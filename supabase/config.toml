@@ -1,0 +1,11 @@
+# Configuração do Supabase CLI (apenas o necessário para as Edge Functions).
+project_id = "motor-outbound-whatsapp"
+
+[functions.processar-fila-disparo]
+verify_jwt = false
+
+[functions.webhook-whatsapp-meta]
+verify_jwt = false
+
+[functions.api-crm-bridge]
+verify_jwt = false
