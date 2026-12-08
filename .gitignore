@@ -48,3 +48,6 @@ supabase/.temp/
 supabase/.branches/
 # lockfiles gerados por deno check local (versão do Deno difere da do edge-runtime)
 supabase/functions/**/deno.lock
+
+.vercel
+.env*
