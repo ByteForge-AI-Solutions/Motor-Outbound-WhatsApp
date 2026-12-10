@@ -2,7 +2,9 @@ import { gerarApiKey } from "@shared/crypto.ts";
 import type { MotivoOptout } from "@shared/optout.ts";
 import type {
   AtualizacaoCampanha,
+  AutorMensagem,
   Campanha,
+  FollowupReservado,
   ItemInbox,
   Lead,
   LeadComCampanha,
@@ -39,6 +41,7 @@ export class RepositorioMemoria implements Repositorio {
   optouts: Array<{ organizacao_id: string; telefone_e164: string; motivo: MotivoOptout }> = [];
   mensagens: MensagemArmazenada[] = [];
   lote: LeadReservado[] = [];
+  followups: FollowupReservado[] = [];
   chamadas: Array<{ metodo: string; args: unknown[] }> = [];
 
   private registrar(metodo: string, ...args: unknown[]) {
@@ -59,6 +62,9 @@ export class RepositorioMemoria implements Repositorio {
       crm_webhook_url: dados.crm_webhook_url ?? null,
       crm_webhook_token: dados.crm_webhook_token ?? null,
       ativo: dados.ativo ?? true,
+      agente_ia_ativo: dados.agente_ia_ativo ?? false,
+      agente_ia_nome: dados.agente_ia_nome ?? "Cláudia",
+      agente_ia_escritorio: dados.agente_ia_escritorio ?? null,
     };
     this.organizacoes.push(org);
     return { org, apiKey: chave };
@@ -108,6 +114,12 @@ export class RepositorioMemoria implements Repositorio {
       enviado_crm: false,
       enviado_em: new Date().toISOString(),
       respondido_em: null,
+      ia_pausada: false,
+      ia_pausada_motivo: null,
+      ia_resumo_qualificacao: null,
+      cadencia_etapa: 0,
+      cadencia_ultimo_envio_em: null,
+      cadencia_encerrada_motivo: null,
       ...dados,
     };
     this.leads.push(l);
@@ -115,7 +127,8 @@ export class RepositorioMemoria implements Repositorio {
   }
 
   private comCampanha(l: Lead): LeadComCampanha {
-    return { ...l, campanha_nome: this.campanhas.find((c) => c.id === l.campanha_id)?.nome ?? "" };
+    const c = this.campanhas.find((x) => x.id === l.campanha_id);
+    return { ...l, campanha_nome: c?.nome ?? "", campanha_template_nome: c?.template_nome ?? "" };
   }
 
   // ---------------------------------------------------------------- fila
@@ -160,16 +173,20 @@ export class RepositorioMemoria implements Repositorio {
     wamid: string;
     timestamp: Date;
     optout: MotivoOptout | null;
+    atendimentoIa: boolean;
   }) {
     const lead = this.leads.find((l) => l.id === d.leadId && l.organizacao_id === d.organizacaoId);
     if (!lead) throw new Error("lead não pertence à organização");
-    if (this.mensagens.some((m) => m.wamid === d.wamid)) return { duplicada: true, handoff: false };
+    if (this.mensagens.some((m) => m.wamid === d.wamid)) return { duplicada: true, handoff: false, atenderComIa: false };
+    const ia = d.atendimentoIa && !lead.ia_pausada && lead.status !== "bloqueado_optout";
     this.mensagens.push({
       id: uuidTeste(),
       organizacao_id: d.organizacaoId,
       lead_id: lead.id,
       campanha_id: lead.campanha_id,
       direcao: "entrada",
+      autor: "lead",
+      template_nome: null,
       conteudo: d.conteudo,
       wamid: d.wamid,
       lida: false,
@@ -177,16 +194,48 @@ export class RepositorioMemoria implements Repositorio {
     });
     lead.respondido_em ??= d.timestamp.toISOString();
     if (lead.status !== "bloqueado_optout") lead.status = "respondido";
+    lead.cadencia_encerrada_motivo ??= "resposta";
     if (d.optout) {
       await this.registrarOptout(d.organizacaoId, lead.telefone_e164, d.optout);
-      return { duplicada: false, handoff: false };
+      return { duplicada: false, handoff: false, atenderComIa: ia };
     }
     const campanha = this.campanhas.find((c) => c.id === lead.campanha_id)!;
-    if (campanha.handoff_automatico && !lead.enviado_crm) {
+    if (!ia && campanha.handoff_automatico && !lead.enviado_crm && lead.status !== "bloqueado_optout") {
       lead.enviado_crm = true;
-      return { duplicada: false, handoff: true };
+      return { duplicada: false, handoff: true, atenderComIa: false };
     }
-    return { duplicada: false, handoff: false };
+    return { duplicada: false, handoff: false, atenderComIa: ia };
+  }
+  async reservarHandoff(organizacaoId: string, leadId: string) {
+    this.registrar("reservarHandoff", organizacaoId, leadId);
+    const l = this.leads.find((x) => x.id === leadId && x.organizacao_id === organizacaoId);
+    if (!l || l.enviado_crm || l.status === "bloqueado_optout") return false;
+    l.enviado_crm = true;
+    return true;
+  }
+  async pausarIa(organizacaoId: string, leadId: string, motivo: string, resumo?: string | null) {
+    this.registrar("pausarIa", organizacaoId, leadId, motivo);
+    const l = this.leads.find((x) => x.id === leadId && x.organizacao_id === organizacaoId);
+    if (!l) return;
+    l.ia_pausada = true;
+    l.ia_pausada_motivo = motivo;
+    if (resumo) l.ia_resumo_qualificacao = resumo;
+  }
+
+  // ------------------------------------------------------------ cadência
+  async reservarFollowups(limite: number) {
+    this.registrar("reservarFollowups", limite);
+    return this.followups.splice(0, limite);
+  }
+  async registrarFollowupEnviado(d: { leadId: string; etapa: number; wamid: string; templateNome: string; conteudo: string }) {
+    this.registrar("registrarFollowupEnviado", d);
+    return true;
+  }
+  async liberarFollowups(leadIds: string[], estornar: boolean) {
+    this.registrar("liberarFollowups", leadIds, estornar);
+  }
+  async encerrarCadenciaPorFalha(leadId: string, detalhe: string) {
+    this.registrar("encerrarCadenciaPorFalha", leadId, detalhe);
   }
   async desfazerReservaHandoff(organizacaoId: string, leadId: string) {
     const lead = this.leads.find((l) => l.id === leadId && l.organizacao_id === organizacaoId);
@@ -197,7 +246,10 @@ export class RepositorioMemoria implements Repositorio {
       this.optouts.push({ organizacao_id: organizacaoId, telefone_e164: telefone, motivo });
     }
     for (const l of this.leads) {
-      if (l.organizacao_id === organizacaoId && l.telefone_e164 === telefone) l.status = "bloqueado_optout";
+      if (l.organizacao_id === organizacaoId && l.telefone_e164 === telefone) {
+        l.status = "bloqueado_optout";
+        l.cadencia_encerrada_motivo ??= "optout";
+      }
     }
   }
 
@@ -273,15 +325,30 @@ export class RepositorioMemoria implements Repositorio {
   async listarMensagens(organizacaoId: string, leadId: string) {
     return this.mensagens.filter((m) => m.organizacao_id === organizacaoId && m.lead_id === leadId);
   }
-  async registrarSaida(organizacaoId: string, leadId: string, campanhaId: string, conteudo: string, wamid: string) {
+  async buscarLeadPorTelefone(organizacaoId: string, telefones: string[]) {
+    const l = [...this.leads].reverse().find((x) => x.organizacao_id === organizacaoId && telefones.includes(x.telefone_e164));
+    return l ? this.comCampanha(l) : null;
+  }
+  async registrarSaida(d: {
+    organizacaoId: string;
+    leadId: string;
+    campanhaId: string;
+    conteudo: string;
+    wamid: string;
+    autor: AutorMensagem;
+    templateNome?: string | null;
+  }) {
+    this.registrar("registrarSaida", d);
     this.mensagens.push({
       id: uuidTeste(),
-      organizacao_id: organizacaoId,
-      lead_id: leadId,
-      campanha_id: campanhaId,
+      organizacao_id: d.organizacaoId,
+      lead_id: d.leadId,
+      campanha_id: d.campanhaId,
       direcao: "saida",
-      conteudo,
-      wamid,
+      autor: d.autor,
+      template_nome: d.templateNome ?? null,
+      conteudo: d.conteudo,
+      wamid: d.wamid,
       lida: true,
       created_at: new Date().toISOString(),
     });

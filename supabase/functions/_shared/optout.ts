@@ -1,6 +1,6 @@
 // Detecção de pedidos de descadastro (opt-out) nas respostas dos leads.
 
-export type MotivoOptout = "palavra_chave" | "botao_meta" | "manual" | "numero_invalido";
+export type MotivoOptout = "palavra_chave" | "botao_meta" | "manual" | "numero_invalido" | "agente_ia";
 
 const PALAVRAS_SAIDA = ["sair", "parar", "stop", "cancelar", "remover"];
 const FRASES_SAIDA = [

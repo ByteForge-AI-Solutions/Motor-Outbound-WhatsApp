@@ -1,11 +1,35 @@
+import {
+  buscarTemplate,
+  CATALOGO_TEMPLATES,
+  descreverEnvioTemplate,
+  ErroVariaveisTemplate,
+  mapeamentoPadrao,
+  resolverVariaveis,
+  TEMPLATE_PRIMEIRO_CONTATO,
+  templateDaEtapa,
+} from "../_shared/catalogo-templates.ts";
 import { extrairOrganizacaoDaChave, HASH_FICTICIO, validarApiKey } from "../_shared/crypto.ts";
-import { enviarParaCrm } from "../_shared/crm.ts";
+import { enviarParaCrm, montarPayloadHandoff } from "../_shared/crm.ts";
 import { erro, ErroHttp, json, lerJson } from "../_shared/http.ts";
-import { enviarMensagemMeta, montarPayloadTexto } from "../_shared/meta.ts";
+import {
+  enviarMensagemMeta,
+  ErroMapeamento,
+  montarPayloadTemplateComValores,
+  montarPayloadTexto,
+  type ResultadoEnvio,
+} from "../_shared/meta.ts";
 import { higienizarTelefoneBR } from "../_shared/telefone.ts";
-import type { AtualizacaoCampanha, Campanha, NovoLead, Organizacao, Repositorio } from "../_shared/tipos.ts";
+import type {
+  AtualizacaoCampanha,
+  Campanha,
+  LeadComCampanha,
+  NovoLead,
+  Organizacao,
+  Repositorio,
+} from "../_shared/tipos.ts";
 import {
   atualizarCampanhaSchema,
+  enviarTemplateSchema,
   formatarErrosZod,
   importarLoteSchema,
   leadImportacaoSchema,
@@ -98,6 +122,12 @@ async function rotear(req: Request, org: Organizacao, deps: DependenciasBridge):
       return inbox(req, org, deps);
     case "POST /responder":
       return responder(req, org, deps);
+    case "GET /templates":
+      return json({ templates: CATALOGO_TEMPLATES });
+    case "POST /templates/enviar":
+      return enviarTemplate(req, org, deps);
+    case "GET /historico":
+      return historico(req, org, deps);
     default:
       return erro(404, "rota_nao_encontrada", `${chave} não existe`);
   }
@@ -141,6 +171,20 @@ async function resumo(org: Organizacao, { repo }: DependenciasBridge): Promise<R
 // ------------------------------------------------------------------ campanhas
 async function criarCampanha(req: Request, org: Organizacao, { repo }: DependenciasBridge): Promise<Response> {
   const dados = validar(novaCampanhaSchema, await lerJson(req));
+  // Templates do catálogo: preenche o mapeamento padrão ou confere a quantidade de variáveis.
+  const doCatalogo = buscarTemplate(dados.template_nome);
+  if (doCatalogo) {
+    if (dados.variaveis_mapeamento.length === 0) {
+      dados.variaveis_mapeamento = mapeamentoPadrao(doCatalogo) ?? [];
+    }
+    if (dados.variaveis_mapeamento.length !== doCatalogo.variaveis.length) {
+      throw new ErroHttp(
+        422,
+        "validacao",
+        `O template ${doCatalogo.nome} tem ${doCatalogo.variaveis.length} variável(is); informe variaveis_mapeamento com a mesma quantidade`,
+      );
+    }
+  }
   const campanha = await repo.criarCampanha(org.id, dados);
   return json({ campanha }, 201);
 }
@@ -276,17 +320,19 @@ async function responder(req: Request, org: Organizacao, deps: DependenciasBridg
     case "reenviar_crm": {
       if (!org.crm_webhook_url) throw new ErroHttp(409, "crm_nao_configurado", "Organização sem crm_webhook_url");
       const mensagens = await repo.listarMensagens(org.id, lead.id);
-      const primeira = mensagens.find((m) => m.direcao === "entrada");
-      if (!primeira) throw new ErroHttp(409, "lead_sem_resposta", "Lead ainda não respondeu");
-      const envio = await enviarParaCrm(deps.fetch, org, {
-        nome: lead.nome,
-        telefone: lead.telefone_e164,
-        empresa: lead.empresa,
-        segmento: lead.segmento,
-        campanha_nome: lead.campanha_nome,
-        primeira_resposta: primeira.conteudo,
-        dados_extras: lead.dados_extras ?? {},
-      });
+      if (!mensagens.some((m) => m.direcao === "entrada")) {
+        throw new ErroHttp(409, "lead_sem_resposta", "Lead ainda não respondeu");
+      }
+      const envio = await enviarParaCrm(
+        deps.fetch,
+        org,
+        montarPayloadHandoff({
+          lead,
+          mensagens,
+          origem: "reenvio_manual",
+          resumoQualificacao: lead.ia_resumo_qualificacao,
+        }),
+      );
       if (!envio.ok) throw new ErroHttp(502, "falha_crm", envio.motivo);
       await repo.marcarEnviadoCrm(org.id, lead.id);
       return json({ ok: true, enviado_crm: true });
@@ -315,15 +361,150 @@ async function responder(req: Request, org: Organizacao, deps: DependenciasBridg
         versao: deps.graphVersion,
         payload: montarPayloadTexto(lead.telefone_e164, corpo.texto),
       });
-      if (!envio.ok) {
-        throw new ErroHttp(502, "falha_meta", envio.erro.mensagem, {
-          meta_codigo: envio.erro.codigo,
-          http_status: envio.erro.httpStatus,
-        });
-      }
-      await repo.registrarSaida(org.id, lead.id, lead.campanha_id, corpo.texto, envio.wamid);
+      falharSeMetaRecusou(envio);
+      await repo.registrarSaida({
+        organizacaoId: org.id,
+        leadId: lead.id,
+        campanhaId: lead.campanha_id,
+        conteudo: corpo.texto,
+        wamid: envio.wamid,
+        autor: "operador",
+      });
       await repo.marcarMensagensLidas(org.id, lead.id);
+      // Um humano assumiu a conversa: o agente de IA para de responder este lead.
+      if (!lead.ia_pausada) await repo.pausarIa(org.id, lead.id, "operador");
       return json({ ok: true, wamid: envio.wamid });
     }
   }
+}
+
+function falharSeMetaRecusou(envio: ResultadoEnvio): asserts envio is { ok: true; wamid: string } {
+  if (!envio.ok) {
+    throw new ErroHttp(502, "falha_meta", envio.erro.mensagem, {
+      meta_codigo: envio.erro.codigo,
+      http_status: envio.erro.httpStatus,
+    });
+  }
+}
+
+/** Lead por ?lead_id= ou ?telefone= (o mais recente da organização com esse número). */
+async function localizarLead(
+  org: Organizacao,
+  repo: Repositorio,
+  ref: { lead_id?: string | null; telefone?: string | number | null },
+): Promise<{ lead: LeadComCampanha | null; telefone: string }> {
+  if (ref.lead_id) {
+    if (!UUID.test(ref.lead_id)) throw new ErroHttp(422, "validacao", "lead_id inválido");
+    const lead = await repo.buscarLead(org.id, ref.lead_id);
+    if (!lead) throw new ErroHttp(404, "lead_nao_encontrado", "Lead não encontrado");
+    return { lead, telefone: lead.telefone_e164 };
+  }
+  const tel = higienizarTelefoneBR(ref.telefone ?? null);
+  if (!tel.ok) throw new ErroHttp(422, "validacao", `telefone ${tel.motivo}`);
+  return { lead: await repo.buscarLeadPorTelefone(org.id, [tel.telefone]), telefone: tel.telefone };
+}
+
+// ------------------------------------------------------------ templates/enviar
+async function enviarTemplate(req: Request, org: Organizacao, deps: DependenciasBridge): Promise<Response> {
+  const { repo } = deps;
+  const corpo = validar(enviarTemplateSchema, await lerJson(req));
+  const template = buscarTemplate(corpo.template)!;
+
+  const desconhecidas = Object.keys(corpo.variaveis).filter((k) => !template.variaveis.some((v) => v.nome === k));
+  if (desconhecidas.length) {
+    throw new ErroHttp(422, "variaveis_desconhecidas", `Variáveis não existem em ${template.nome}`, {
+      desconhecidas,
+      aceitas: template.variaveis.map((v) => v.nome),
+    });
+  }
+  if (!org.whatsapp_phone_number_id || !org.whatsapp_access_token) {
+    throw new ErroHttp(409, "whatsapp_nao_configurado", "Organização sem Phone Number ID/token da Meta");
+  }
+
+  const { lead, telefone } = await localizarLead(org, repo, corpo);
+  const bloqueados = await repo.telefonesBloqueados(org.id, [telefone]);
+  if (bloqueados.size > 0 || lead?.status === "bloqueado_optout") {
+    throw new ErroHttp(409, "lead_optout", "Contato pediu para não receber mensagens");
+  }
+
+  let valores: string[];
+  let payload;
+  try {
+    valores = resolverVariaveis(template, corpo.variaveis, lead);
+    payload = montarPayloadTemplateComValores({
+      telefone,
+      templateNome: template.nome,
+      templateIdioma: template.idioma,
+      valores,
+    });
+  } catch (e) {
+    if (e instanceof ErroVariaveisTemplate) {
+      throw new ErroHttp(422, "variaveis_ausentes", e.message, { faltando: e.faltando });
+    }
+    if (e instanceof ErroMapeamento) throw new ErroHttp(422, "validacao", e.message);
+    throw e;
+  }
+
+  const envio = await enviarMensagemMeta(deps.fetch, {
+    phoneNumberId: org.whatsapp_phone_number_id,
+    token: org.whatsapp_access_token,
+    versao: deps.graphVersion,
+    payload,
+  });
+  falharSeMetaRecusou(envio);
+
+  // Sem lead (número que não veio de campanha) o envio acontece, mas não há histórico onde gravar.
+  if (lead) {
+    await repo.registrarSaida({
+      organizacaoId: org.id,
+      leadId: lead.id,
+      campanhaId: lead.campanha_id,
+      conteudo: descreverEnvioTemplate(template.nome, valores),
+      wamid: envio.wamid,
+      autor: "crm",
+      templateNome: template.nome,
+    });
+  }
+
+  return json({
+    ok: true,
+    wamid: envio.wamid,
+    template: template.nome,
+    categoria: template.categoria,
+    telefone,
+    lead_id: lead?.id ?? null,
+    variaveis: Object.fromEntries(template.variaveis.map((v, i) => [v.nome, valores[i]])),
+    historico_registrado: Boolean(lead),
+  });
+}
+
+// ------------------------------------------------------------------- historico
+async function historico(req: Request, org: Organizacao, { repo }: DependenciasBridge): Promise<Response> {
+  const p = new URL(req.url).searchParams;
+  if (!p.get("lead_id") && !p.get("telefone")) {
+    throw new ErroHttp(422, "validacao", "Informe lead_id ou telefone");
+  }
+  const { lead } = await localizarLead(org, repo, { lead_id: p.get("lead_id"), telefone: p.get("telefone") });
+  if (!lead) throw new ErroHttp(404, "lead_nao_encontrado", "Lead não encontrado");
+
+  const mensagens = await repo.listarMensagens(org.id, lead.id);
+  const emCadencia = lead.campanha_template_nome === TEMPLATE_PRIMEIRO_CONTATO &&
+    !lead.cadencia_encerrada_motivo && !lead.respondido_em;
+  const proxima = emCadencia ? templateDaEtapa(lead.cadencia_etapa + 1) : null;
+  return json({
+    lead,
+    atendimento: {
+      ia_pausada: lead.ia_pausada,
+      ia_pausada_motivo: lead.ia_pausada_motivo,
+      resumo_qualificacao: lead.ia_resumo_qualificacao,
+      enviado_crm: lead.enviado_crm,
+    },
+    cadencia: {
+      etapa: lead.cadencia_etapa,
+      ultimo_envio_em: lead.cadencia_ultimo_envio_em,
+      encerrada_motivo: lead.cadencia_encerrada_motivo,
+      proximo_template: proxima?.nome ?? null,
+    },
+    mensagens,
+  });
 }

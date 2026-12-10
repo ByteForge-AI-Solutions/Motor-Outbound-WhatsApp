@@ -1,6 +1,20 @@
-// Handoff do lead que respondeu para o CRM do escritório.
+// Handoff do lead para o CRM do escritório (endpoint receber-lead-outbound,
+// configurado em organizacoes.crm_webhook_url).
+
+import type { AutorMensagem, LeadComCampanha, MensagemInbox } from "./tipos.ts";
+
+export type OrigemHandoff = "resposta_lead" | "agente_ia" | "falha_agente_ia" | "reenvio_manual";
+
+export interface MensagemHistoricoCrm {
+  direcao: "entrada" | "saida";
+  autor: AutorMensagem | null;
+  template_nome: string | null;
+  conteudo: string;
+  created_at: string;
+}
 
 export interface PayloadHandoffCrm {
+  lead_id: string;
   nome: string;
   telefone: string;
   empresa: string | null;
@@ -8,6 +22,11 @@ export interface PayloadHandoffCrm {
   campanha_nome: string;
   primeira_resposta: string;
   dados_extras: Record<string, unknown>;
+  origem: OrigemHandoff;
+  /** Resumo da qualificação feito pelo agente de IA (null fora desse fluxo). */
+  resumo_qualificacao: string | null;
+  /** Conversa completa, em ordem cronológica. */
+  historico: MensagemHistoricoCrm[];
 }
 
 export interface DestinoCrm {
@@ -16,6 +35,37 @@ export interface DestinoCrm {
 }
 
 export type ResultadoHandoff = { ok: true } | { ok: false; motivo: string };
+
+export function montarPayloadHandoff(params: {
+  lead: LeadComCampanha;
+  mensagens: MensagemInbox[];
+  origem: OrigemHandoff;
+  resumoQualificacao?: string | null;
+  /** Usado quando a mensagem do lead ainda não aparece em `mensagens`. */
+  primeiraRespostaPadrao?: string;
+}): PayloadHandoffCrm {
+  const { lead, mensagens } = params;
+  const primeira = mensagens.find((m) => m.direcao === "entrada")?.conteudo ?? params.primeiraRespostaPadrao ?? "";
+  return {
+    lead_id: lead.id,
+    nome: lead.nome,
+    telefone: lead.telefone_e164,
+    empresa: lead.empresa,
+    segmento: lead.segmento,
+    campanha_nome: lead.campanha_nome,
+    primeira_resposta: primeira,
+    dados_extras: lead.dados_extras ?? {},
+    origem: params.origem,
+    resumo_qualificacao: params.resumoQualificacao ?? null,
+    historico: mensagens.map((m) => ({
+      direcao: m.direcao,
+      autor: m.autor,
+      template_nome: m.template_nome,
+      conteudo: m.conteudo,
+      created_at: m.created_at,
+    })),
+  };
+}
 
 export async function enviarParaCrm(
   fetchFn: typeof fetch,

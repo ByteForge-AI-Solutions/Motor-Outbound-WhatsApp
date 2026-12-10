@@ -112,6 +112,36 @@ export function montarPayloadTemplate(params: {
   };
 }
 
+/** Template com os valores de {{1}}..{{n}} do corpo já resolvidos, na ordem. */
+export function montarPayloadTemplateComValores(params: {
+  telefone: string;
+  templateNome: string;
+  templateIdioma: string;
+  valores: string[];
+}): PayloadTemplate {
+  const parametros = params.valores.map((valor, i) => {
+    const texto = limparParametro(valor);
+    if (!texto) throw new ErroMapeamento(`Variável {{${i + 1}}} vazia`);
+    return { type: "text" as const, text: texto };
+  });
+  return {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: params.telefone,
+    type: "template",
+    template: {
+      name: params.templateNome,
+      language: { code: params.templateIdioma },
+      ...(parametros.length ? { components: [{ type: "body" as const, parameters: parametros }] } : {}),
+    },
+  };
+}
+
+/** Valores efetivamente enviados (header e depois body), para o histórico. */
+export function valoresDoPayload(payload: PayloadTemplate): string[] {
+  return (payload.template.components ?? []).flatMap((c) => c.parameters.map((p) => p.text));
+}
+
 export function montarPayloadTexto(telefone: string, texto: string) {
   return {
     messaging_product: "whatsapp" as const,

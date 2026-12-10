@@ -1,7 +1,9 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type {
   AtualizacaoCampanha,
+  AutorMensagem,
   Campanha,
+  FollowupReservado,
   ItemInbox,
   LeadComCampanha,
   LeadReservado,
@@ -10,6 +12,7 @@ import type {
   NovoLead,
   Organizacao,
   Repositorio,
+  ResultadoEntrada,
 } from "./tipos.ts";
 import type { MotivoOptout } from "./optout.ts";
 
@@ -20,20 +23,26 @@ const COLUNAS_CAMPANHA =
 
 const COLUNAS_LEAD =
   "id, organizacao_id, campanha_id, nome, telefone_e164, empresa, segmento, dados_extras, status, wamid, " +
-  "enviado_crm, enviado_em, respondido_em, campanhas(nome)";
+  "enviado_crm, enviado_em, respondido_em, ia_pausada, ia_pausada_motivo, ia_resumo_qualificacao, " +
+  "cadencia_etapa, cadencia_ultimo_envio_em, cadencia_encerrada_motivo, campanhas(nome, template_nome)";
 
 const COLUNAS_ORG =
-  "id, nome, slug, api_key_hash, whatsapp_phone_number_id, whatsapp_access_token, crm_webhook_url, crm_webhook_token, ativo";
+  "id, nome, slug, api_key_hash, whatsapp_phone_number_id, whatsapp_access_token, crm_webhook_url, crm_webhook_token, ativo, " +
+  "agente_ia_ativo, agente_ia_nome, agente_ia_escritorio";
+
+const COLUNAS_MENSAGEM = "id, direcao, autor, template_nome, conteudo, wamid, lida, created_at";
 
 function falhar(contexto: string, error: { message: string } | null): void {
   if (error) throw new Error(`${contexto}: ${error.message}`);
 }
 
-type LinhaLead = Omit<LeadComCampanha, "campanha_nome"> & { campanhas: { nome: string } | null };
+type LinhaLead = Omit<LeadComCampanha, "campanha_nome" | "campanha_template_nome"> & {
+  campanhas: { nome: string; template_nome: string } | null;
+};
 
 function paraLeadComCampanha(l: LinhaLead): LeadComCampanha {
   const { campanhas, ...resto } = l;
-  return { ...resto, campanha_nome: campanhas?.nome ?? "" };
+  return { ...resto, campanha_nome: campanhas?.nome ?? "", campanha_template_nome: campanhas?.template_nome ?? "" };
 }
 
 export function criarClienteServico(url: string, serviceRoleKey: string): SupabaseClient {
@@ -160,7 +169,8 @@ export class RepositorioSupabase implements Repositorio {
     wamid: string;
     timestamp: Date;
     optout: MotivoOptout | null;
-  }): Promise<{ duplicada: boolean; handoff: boolean }> {
+    atendimentoIa: boolean;
+  }): Promise<ResultadoEntrada> {
     const { data, error } = await this.db.rpc("registrar_mensagem_entrada", {
       p_organizacao_id: d.organizacaoId,
       p_lead_id: d.leadId,
@@ -168,10 +178,82 @@ export class RepositorioSupabase implements Repositorio {
       p_wamid: d.wamid,
       p_ts: d.timestamp.toISOString(),
       p_optout_motivo: d.optout,
+      p_atendimento_ia: d.atendimentoIa,
     });
     falhar("registrar_mensagem_entrada", error);
-    const linha = ((data ?? []) as Array<{ duplicada: boolean; handoff: boolean }>)[0];
-    return linha ?? { duplicada: true, handoff: false };
+    const linha = ((data ?? []) as Array<{ duplicada: boolean; handoff: boolean; atender_com_ia: boolean }>)[0];
+    if (!linha) return { duplicada: true, handoff: false, atenderComIa: false };
+    return { duplicada: linha.duplicada, handoff: linha.handoff, atenderComIa: linha.atender_com_ia };
+  }
+
+  async reservarHandoff(organizacaoId: string, leadId: string): Promise<boolean> {
+    const { data, error } = await this.db
+      .from("leads_outbound")
+      .update({ enviado_crm: true })
+      .eq("organizacao_id", organizacaoId)
+      .eq("id", leadId)
+      .eq("enviado_crm", false)
+      .neq("status", "bloqueado_optout")
+      .select("id");
+    falhar("reservarHandoff", error);
+    return (data?.length ?? 0) > 0;
+  }
+
+  async pausarIa(organizacaoId: string, leadId: string, motivo: string, resumoQualificacao?: string | null) {
+    const { error } = await this.db
+      .from("leads_outbound")
+      .update({
+        ia_pausada: true,
+        ia_pausada_em: new Date().toISOString(),
+        ia_pausada_motivo: motivo,
+        ...(resumoQualificacao ? { ia_resumo_qualificacao: resumoQualificacao.slice(0, 2000) } : {}),
+      })
+      .eq("organizacao_id", organizacaoId)
+      .eq("id", leadId);
+    falhar("pausarIa", error);
+  }
+
+  // ------------------------------------------------------------- cadência
+  async reservarFollowups(limite: number): Promise<FollowupReservado[]> {
+    const { data, error } = await this.db.rpc("claim_followups_cadencia", { p_limite: limite });
+    falhar("claim_followups_cadencia", error);
+    return (data ?? []) as FollowupReservado[];
+  }
+
+  async registrarFollowupEnviado(d: {
+    leadId: string;
+    etapa: number;
+    wamid: string;
+    templateNome: string;
+    conteudo: string;
+  }): Promise<boolean> {
+    const { data, error } = await this.db.rpc("registrar_followup_enviado", {
+      p_lead_id: d.leadId,
+      p_etapa: d.etapa,
+      p_wamid: d.wamid,
+      p_template_nome: d.templateNome,
+      p_conteudo: d.conteudo,
+    });
+    falhar("registrar_followup_enviado", error);
+    return data === true;
+  }
+
+  async liberarFollowups(leadIds: string[], estornarTentativa: boolean): Promise<void> {
+    if (!leadIds.length) return;
+    const { error } = await this.db.rpc("liberar_followups", {
+      p_lead_ids: leadIds,
+      p_estornar_tentativa: estornarTentativa,
+    });
+    falhar("liberar_followups", error);
+  }
+
+  async encerrarCadenciaPorFalha(leadId: string, detalhe: string): Promise<void> {
+    const { error } = await this.db
+      .from("leads_outbound")
+      .update({ cadencia_encerrada_motivo: "falha", cadencia_erro: detalhe.slice(0, 500), cadencia_reservado_em: null })
+      .eq("id", leadId)
+      .is("cadencia_encerrada_motivo", null);
+    falhar("encerrarCadenciaPorFalha", error);
   }
 
   async desfazerReservaHandoff(organizacaoId: string, leadId: string): Promise<void> {
@@ -320,10 +402,24 @@ export class RepositorioSupabase implements Repositorio {
     return data ? paraLeadComCampanha(data as unknown as LinhaLead) : null;
   }
 
+  async buscarLeadPorTelefone(organizacaoId: string, telefones: string[]): Promise<LeadComCampanha | null> {
+    if (!telefones.length) return null;
+    const { data, error } = await this.db
+      .from("leads_outbound")
+      .select(COLUNAS_LEAD)
+      .eq("organizacao_id", organizacaoId)
+      .in("telefone_e164", telefones)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    falhar("buscarLeadPorTelefone", error);
+    const linha = (data ?? [])[0] as unknown as LinhaLead | undefined;
+    return linha ? paraLeadComCampanha(linha) : null;
+  }
+
   async listarMensagens(organizacaoId: string, leadId: string): Promise<MensagemInbox[]> {
     const { data, error } = await this.db
       .from("mensagens_inbox")
-      .select("id, direcao, conteudo, wamid, lida, created_at")
+      .select(COLUNAS_MENSAGEM)
       .eq("organizacao_id", organizacaoId)
       .eq("lead_id", leadId)
       .order("created_at", { ascending: true })
@@ -332,20 +428,24 @@ export class RepositorioSupabase implements Repositorio {
     return (data ?? []) as MensagemInbox[];
   }
 
-  async registrarSaida(
-    organizacaoId: string,
-    leadId: string,
-    campanhaId: string,
-    conteudo: string,
-    wamid: string,
-  ): Promise<void> {
+  async registrarSaida(d: {
+    organizacaoId: string;
+    leadId: string;
+    campanhaId: string;
+    conteudo: string;
+    wamid: string;
+    autor: AutorMensagem;
+    templateNome?: string | null;
+  }): Promise<void> {
     const { error } = await this.db.from("mensagens_inbox").insert({
-      organizacao_id: organizacaoId,
-      lead_id: leadId,
-      campanha_id: campanhaId,
+      organizacao_id: d.organizacaoId,
+      lead_id: d.leadId,
+      campanha_id: d.campanhaId,
       direcao: "saida",
-      conteudo,
-      wamid,
+      autor: d.autor,
+      template_nome: d.templateNome ?? null,
+      conteudo: d.conteudo,
+      wamid: d.wamid,
       lida: true,
     });
     falhar("registrarSaida", error);

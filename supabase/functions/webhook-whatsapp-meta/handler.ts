@@ -1,16 +1,36 @@
+import { despedidaOptout, gerarTurnoAgente } from "../_shared/agente-ia.ts";
 import { comparacaoSegura, validarAssinaturaMeta } from "../_shared/crypto.ts";
-import { enviarParaCrm } from "../_shared/crm.ts";
+import { enviarParaCrm, montarPayloadHandoff, type OrigemHandoff } from "../_shared/crm.ts";
 import { erro, json } from "../_shared/http.ts";
-import { extrairEventosWebhook, motivoOptoutPorErroEntrega } from "../_shared/meta.ts";
+import {
+  enviarMensagemMeta,
+  type EventoMensagem,
+  extrairEventosWebhook,
+  GRAPH_VERSION_PADRAO,
+  montarPayloadTexto,
+  motivoOptoutPorErroEntrega,
+} from "../_shared/meta.ts";
 import { detectarOptout } from "../_shared/optout.ts";
 import { variantesWaIdBR } from "../_shared/telefone.ts";
-import type { Organizacao, Repositorio } from "../_shared/tipos.ts";
+import type { LeadComCampanha, MensagemInbox, Organizacao, Repositorio } from "../_shared/tipos.ts";
+
+const JANELA_ATENDIMENTO_MS = 24 * 60 * 60 * 1000;
 
 export interface DependenciasWebhook {
   repo: Repositorio;
   fetch: typeof fetch;
   verifyToken: string | undefined;
   appSecret: string | undefined;
+  /** OPENAI_API_KEY. Sem ela o agente fica desligado e vale o handoff direto ao CRM. */
+  openaiApiKey?: string;
+  openaiModelo?: string;
+  graphVersion?: string;
+  agora?: () => Date;
+  /**
+   * Executa o atendimento por IA depois de responder 200 à Meta
+   * (EdgeRuntime.waitUntil). Sem ela, o atendimento é aguardado na requisição.
+   */
+  emSegundoPlano?: (tarefa: Promise<unknown>) => void;
   log?: (msg: string, dados?: Record<string, unknown>) => void;
 }
 
@@ -44,7 +64,17 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
     return orgs.get(phoneNumberId) ?? null;
   };
 
-  const resultado = { status_processados: 0, mensagens_processadas: 0, handoffs: 0, optouts: 0, ignorados: 0 };
+  const resultado = {
+    status_processados: 0,
+    mensagens_processadas: 0,
+    handoffs: 0,
+    optouts: 0,
+    atendimentos_ia: 0,
+    ignorados: 0,
+  };
+  // Só começam depois que todas as mensagens desta entrega estiverem gravadas,
+  // para que uma rajada de mensagens do mesmo lead gere uma única resposta.
+  const tarefasIa: Array<() => Promise<void>> = [];
 
   for (const ev of status) {
     const org = await organizacaoDo(ev.phoneNumberId);
@@ -84,6 +114,7 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
 
     const optout = detectarOptout({ tipo: msg.tipo, texto: msg.texto, botaoPayload: msg.botaoPayload });
     const conteudo = (msg.texto ?? `[${msg.tipo}]`).slice(0, 4096);
+    const iaDisponivel = Boolean(deps.openaiApiKey && org.agente_ia_ativo && org.whatsapp_access_token);
 
     const registro = await deps.repo.registrarEntrada({
       organizacaoId: org.id,
@@ -92,6 +123,7 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
       wamid: msg.wamid,
       timestamp: msg.timestamp,
       optout,
+      atendimentoIa: iaDisponivel,
     });
     if (registro.duplicada) continue;
 
@@ -99,15 +131,12 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
     if (optout) resultado.optouts++;
 
     if (registro.handoff) {
-      const envio = await enviarParaCrm(deps.fetch, org, {
-        nome: lead.nome,
-        telefone: lead.telefone_e164,
-        empresa: lead.empresa,
-        segmento: lead.segmento,
-        campanha_nome: lead.campanha_nome,
-        primeira_resposta: conteudo,
-        dados_extras: lead.dados_extras ?? {},
-      });
+      const historico = await deps.repo.listarMensagens(org.id, lead.id);
+      const envio = await enviarParaCrm(
+        deps.fetch,
+        org,
+        montarPayloadHandoff({ lead, mensagens: historico, origem: "resposta_lead", primeiraRespostaPadrao: conteudo }),
+      );
       if (envio.ok) {
         resultado.handoffs++;
       } else {
@@ -116,9 +145,162 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
         log("falha no handoff ao CRM", { organizacao_id: org.id, lead_id: lead.id, motivo: envio.motivo });
       }
     }
+
+    if (registro.atenderComIa) {
+      resultado.atendimentos_ia++;
+      tarefasIa.push(() =>
+        atenderComIa({ org, lead, msg, optout: optout !== null }, deps).catch((e) =>
+          log("erro no atendimento por IA", { organizacao_id: org.id, lead_id: lead.id, erro: (e as Error).message })
+        )
+      );
+    }
+  }
+
+  if (tarefasIa.length) {
+    const todas = Promise.all(tarefasIa.map((tarefa) => tarefa()));
+    if (deps.emSegundoPlano) deps.emSegundoPlano(todas);
+    else await todas;
   }
 
   return json({ ok: true, ...resultado });
+}
+
+// ----------------------------------------------------------------------------
+// Atendimento pela IA
+// ----------------------------------------------------------------------------
+
+interface ContextoAtendimento {
+  org: Organizacao;
+  lead: LeadComCampanha;
+  msg: EventoMensagem;
+  /** Opt-out já detectado por palavra-chave/botão (e registrado no banco). */
+  optout: boolean;
+}
+
+/** Existe mensagem do lead mais nova que esta? Então a mais nova é que será respondida. */
+function chegouMensagemMaisNova(mensagens: MensagemInbox[], msg: EventoMensagem): boolean {
+  return mensagens.some(
+    (m) => m.direcao === "entrada" && m.wamid !== msg.wamid && new Date(m.created_at).getTime() > msg.timestamp.getTime(),
+  );
+}
+
+async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook): Promise<void> {
+  const { org, msg } = ctx;
+  const { repo } = deps;
+  const log = deps.log ?? (() => {});
+  const agora = (deps.agora ?? (() => new Date()))();
+
+  // Fora da janela de 24h a Meta só aceita template (ex.: reentrega muito atrasada).
+  const foraDaJanela = agora.getTime() - msg.timestamp.getTime() > JANELA_ATENDIMENTO_MS;
+
+  if (ctx.optout) {
+    if (!foraDaJanela) await enviarTextoIa(ctx, deps, despedidaOptout(ctx.lead.nome));
+    return;
+  }
+
+  if (foraDaJanela) {
+    // A IA não pode mais responder com texto livre: um humano assume pelo CRM.
+    log("mensagem fora da janela de 24h; encaminhando ao CRM", { organizacao_id: org.id, lead_id: ctx.lead.id });
+    await encaminharAoCrm(ctx, deps, "resposta_lead", null);
+    return;
+  }
+
+  const historico = await repo.listarMensagens(org.id, ctx.lead.id);
+  if (chegouMensagemMaisNova(historico, msg)) return;
+
+  const resultado = await gerarTurnoAgente(
+    deps.fetch,
+    { apiKey: deps.openaiApiKey!, modelo: deps.openaiModelo },
+    {
+      nomeAgente: org.agente_ia_nome || "Cláudia",
+      escritorio: org.agente_ia_escritorio || org.nome,
+      lead: ctx.lead,
+      mensagens: historico,
+    },
+  );
+
+  if (!resultado.ok) {
+    // Sem IA, um humano assume: pausa o agente e entrega a conversa ao CRM.
+    log("falha no agente de IA; encaminhando ao CRM", { organizacao_id: org.id, lead_id: ctx.lead.id, motivo: resultado.motivo });
+    await encaminharAoCrm(ctx, deps, "falha_agente_ia", null);
+    return;
+  }
+
+  // Estado pode ter mudado enquanto a OpenAI respondia (nova mensagem, operador assumiu, opt-out).
+  const [atual, historicoAtual] = await Promise.all([
+    repo.buscarLead(org.id, ctx.lead.id),
+    repo.listarMensagens(org.id, ctx.lead.id),
+  ]);
+  if (!atual || atual.ia_pausada || atual.status === "bloqueado_optout") return;
+  if (chegouMensagemMaisNova(historicoAtual, msg)) return;
+
+  const { turno } = resultado;
+  switch (turno.classificacao) {
+    case "opt_out":
+      await repo.registrarOptout(org.id, atual.telefone_e164, "agente_ia");
+      await enviarTextoIa(ctx, deps, turno.resposta);
+      log("opt-out classificado pela IA", { organizacao_id: org.id, lead_id: atual.id });
+      break;
+    case "encaminhar_crm":
+      await enviarTextoIa(ctx, deps, turno.resposta);
+      await encaminharAoCrm({ ...ctx, lead: atual }, deps, "agente_ia", turno.resumo_qualificacao);
+      break;
+    case "continuar":
+      await enviarTextoIa(ctx, deps, turno.resposta);
+      break;
+  }
+}
+
+async function enviarTextoIa(ctx: ContextoAtendimento, deps: DependenciasWebhook, texto: string): Promise<boolean> {
+  const { org, lead } = ctx;
+  const envio = await enviarMensagemMeta(deps.fetch, {
+    phoneNumberId: org.whatsapp_phone_number_id!,
+    token: org.whatsapp_access_token!,
+    versao: deps.graphVersion ?? GRAPH_VERSION_PADRAO,
+    payload: montarPayloadTexto(lead.telefone_e164, texto),
+  });
+  if (!envio.ok) {
+    deps.log?.("falha ao enviar resposta da IA", {
+      organizacao_id: org.id,
+      lead_id: lead.id,
+      meta_codigo: envio.erro.codigo,
+      motivo: envio.erro.mensagem,
+    });
+    return false;
+  }
+  await deps.repo.registrarSaida({
+    organizacaoId: org.id,
+    leadId: lead.id,
+    campanhaId: lead.campanha_id,
+    conteudo: texto,
+    wamid: envio.wamid,
+    autor: "ia",
+  });
+  return true;
+}
+
+/** Pausa a IA no lead (o advogado assume) e envia histórico + qualificação ao CRM. */
+async function encaminharAoCrm(
+  ctx: ContextoAtendimento,
+  deps: DependenciasWebhook,
+  origem: OrigemHandoff,
+  resumo: string | null,
+): Promise<void> {
+  const { org, lead } = ctx;
+  const motivo = origem === "agente_ia" ? "encaminhado_crm" : origem === "falha_agente_ia" ? "falha_agente_ia" : "fora_da_janela";
+  await deps.repo.pausarIa(org.id, lead.id, motivo, resumo);
+  if (!(await deps.repo.reservarHandoff(org.id, lead.id))) return; // já estava no CRM
+
+  const historico = await deps.repo.listarMensagens(org.id, lead.id);
+  const envio = await enviarParaCrm(
+    deps.fetch,
+    org,
+    montarPayloadHandoff({ lead, mensagens: historico, origem, resumoQualificacao: resumo }),
+  );
+  if (!envio.ok) {
+    await deps.repo.desfazerReservaHandoff(org.id, lead.id);
+    deps.log?.("falha no handoff ao CRM", { organizacao_id: org.id, lead_id: lead.id, motivo: envio.motivo });
+  }
 }
 
 async function verificarAssinaturaWebhook(req: Request, deps: DependenciasWebhook): Promise<Response> {

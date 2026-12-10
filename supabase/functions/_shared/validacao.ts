@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { NOMES_TEMPLATES } from "./catalogo-templates.ts";
 
 const HORA = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
 const CAMPO_MAPEAMENTO = /^(nome|primeiro_nome|empresa|segmento|telefone|extras\.[A-Za-z0-9_]{1,64}|fixo:.{1,200})$/;
@@ -78,6 +79,19 @@ export const responderSchema = z.discriminatedUnion("acao", [
   z.object({ acao: z.literal("reenviar_crm"), lead_id: z.uuid() }).strict(),
   z.object({ acao: z.literal("marcar_lida"), lead_id: z.uuid() }).strict(),
 ]);
+
+export const enviarTemplateSchema = z
+  .object({
+    template: z.enum(NOMES_TEMPLATES),
+    lead_id: z.uuid().optional(),
+    telefone: z.union([z.string(), z.number()]).optional(),
+    // Chaves = nomes das variáveis do catálogo (nome, empresa, advogado, data, horario, link).
+    variaveis: z.record(z.string(), z.string().max(1024)).default({}),
+  })
+  .strict()
+  .refine((b) => (b.lead_id === undefined) !== (b.telefone === undefined), {
+    message: "Informe lead_id ou telefone (apenas um dos dois)",
+  });
 
 export function formatarErrosZod(e: z.ZodError): Array<{ caminho: string; mensagem: string }> {
   return e.issues.map((i) => ({ caminho: i.path.join("."), mensagem: i.message }));

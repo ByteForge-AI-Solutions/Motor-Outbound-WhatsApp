@@ -5,10 +5,10 @@ import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-const MIGRACAO = readFileSync(
-  fileURLToPath(new URL("../../supabase/migrations/001_motor_outbound_multitenant.sql", import.meta.url)),
-  "utf8",
-);
+const lerMigracao = (arquivo: string) =>
+  readFileSync(fileURLToPath(new URL(`../../supabase/migrations/${arquivo}`, import.meta.url)), "utf8");
+const MIGRACAO = lerMigracao("001_motor_outbound_multitenant.sql");
+const MIGRACAO_002 = lerMigracao("002_catalogo_cadencia_agente_ia.sql");
 const HASH = "a".repeat(64);
 
 let db: PGlite;
@@ -39,14 +39,15 @@ async function criarCampanha(orgId: string, extra: Record<string, unknown> = {})
     horario_fim: "23:59:59",
     dias_semana: [1, 2, 3, 4, 5, 6, 7],
     handoff_automatico: true,
+    template_nome: "prospeccao_v1",
     ...extra,
   };
   return (
     await um<{ id: string }>(
       `insert into public.campanhas (organizacao_id, nome, template_nome, status, limite_diario, lote_por_minuto,
                                      horario_inicio, horario_fim, dias_semana, handoff_automatico)
-       values ($1, 'Campanha', 'prospeccao_v1', $2, $3, $4, $5, $6, $7, $8) returning id`,
-      [orgId, c.status, c.limite_diario, c.lote_por_minuto, c.horario_inicio, c.horario_fim, c.dias_semana, c.handoff_automatico],
+       values ($1, 'Campanha', $9, $2, $3, $4, $5, $6, $7, $8) returning id`,
+      [orgId, c.status, c.limite_diario, c.lote_por_minuto, c.horario_inicio, c.horario_fim, c.dias_semana, c.handoff_automatico, c.template_nome],
     )
   ).id;
 }
@@ -91,6 +92,8 @@ beforeAll(async () => {
   await db.exec("create role anon; create role authenticated; create role service_role;");
   await db.exec(MIGRACAO);
   await db.exec(MIGRACAO); // idempotente
+  await db.exec(MIGRACAO_002);
+  await db.exec(MIGRACAO_002); // idempotente
 }, 60_000);
 
 beforeEach(async () => {
@@ -118,11 +121,16 @@ describe("migração", () => {
         );
         expect(r.pode, `${papel} em ${relname}`).toBe(false);
       }
-      const f = await um<{ pode: boolean }>(
-        `select has_function_privilege($1, 'public.claim_lote_disparo(int)', 'execute') as pode`,
-        [papel],
-      );
-      expect(f.pode).toBe(false);
+      for (const assinatura of [
+        "public.claim_lote_disparo(int)",
+        "public.claim_followups_cadencia(int)",
+        "public.registrar_followup_enviado(uuid, int, text, text, text)",
+        "public.liberar_followups(uuid[], boolean)",
+        "public.registrar_mensagem_entrada(uuid, uuid, text, text, timestamptz, text, boolean)",
+      ]) {
+        const f = await um<{ pode: boolean }>(`select has_function_privilege($1, $2, 'execute') as pode`, [papel, assinatura]);
+        expect(f.pode, `${papel} em ${assinatura}`).toBe(false);
+      }
     }
   });
 
@@ -268,17 +276,17 @@ describe("status, respostas e contadores", () => {
   it("registrar_mensagem_entrada: handoff único, idempotência por wamid e opt-out", async () => {
     const { org, camp, lead } = await leadEnviado();
     const entrada = (wamid: string, optout: string | null = null) =>
-      um<{ duplicada: boolean; handoff: boolean }>(
+      um<{ duplicada: boolean; handoff: boolean; atender_com_ia: boolean }>(
         "select * from public.registrar_mensagem_entrada($1, $2, 'oi', $3, now(), $4)",
         [org, lead, wamid, optout],
       );
 
-    expect(await entrada("in.1")).toEqual({ duplicada: false, handoff: true });
-    expect(await entrada("in.1")).toEqual({ duplicada: true, handoff: false });
-    expect(await entrada("in.2")).toEqual({ duplicada: false, handoff: false });
+    expect(await entrada("in.1")).toEqual({ duplicada: false, handoff: true, atender_com_ia: false });
+    expect(await entrada("in.1")).toEqual({ duplicada: true, handoff: false, atender_com_ia: false });
+    expect(await entrada("in.2")).toEqual({ duplicada: false, handoff: false, atender_com_ia: false });
     expect(await contadores(camp)).toMatchObject({ respondidos: 1 });
 
-    expect(await entrada("in.3", "palavra_chave")).toEqual({ duplicada: false, handoff: false });
+    expect(await entrada("in.3", "palavra_chave")).toEqual({ duplicada: false, handoff: false, atender_com_ia: false });
     const l = await um<{ status: string }>("select status from public.leads_outbound where id = $1", [lead]);
     expect(l.status).toBe("bloqueado_optout");
     const bl = await todos("select motivo from public.optouts_blacklist where organizacao_id = $1", [org]);
@@ -323,5 +331,164 @@ describe("status, respostas e contadores", () => {
       [org, camp],
     );
     expect(await contadores(camp)).toMatchObject({ total_leads: 1010 });
+  });
+});
+
+describe("cadência de follow-up e agente de IA (migração 002)", () => {
+  const PRIMEIRO_CONTATO = "execucao_fiscal_contato_v8";
+
+  /** Lead já contatado pelo template de primeiro contato há `horas` horas. */
+  async function leadContatado(horas: number, extraCampanha: Record<string, unknown> = {}, slug?: string) {
+    const org = await criarOrg(slug ?? `c${Math.random().toString(36).slice(2, 8)}`);
+    const camp = await criarCampanha(org, { template_nome: PRIMEIRO_CONTATO, ...extraCampanha });
+    await criarLeads(org, camp, 1);
+    const lead = (await um<{ id: string }>("select id from public.leads_outbound where campanha_id = $1", [camp])).id;
+    await db.query(
+      `update public.leads_outbound
+          set status = 'entregue', wamid = 'wamid.' || id, enviado_em = now() - make_interval(hours => $2)
+        where id = $1`,
+      [lead, horas],
+    );
+    return { org, camp, lead };
+  }
+
+  const claimFup = (limite = 100) =>
+    todos<{ lead_id: string; etapa: number; tentativas: number; whatsapp_access_token: string }>(
+      "select * from public.claim_followups_cadencia($1)",
+      [limite],
+    );
+  const enviado = (lead: string, etapa: number, wamid = `fup.${lead}.${etapa}`) =>
+    um<{ ok: boolean }>(
+      "select public.registrar_followup_enviado($1, $2, $3, 'tpl', '[Template tpl]') as ok",
+      [lead, etapa, wamid],
+    );
+  const estado = (lead: string) =>
+    um<{ cadencia_etapa: number; cadencia_encerrada_motivo: string | null; cadencia_reservado_em: string | null }>(
+      "select cadencia_etapa, cadencia_encerrada_motivo, cadencia_reservado_em from public.leads_outbound where id = $1",
+      [lead],
+    );
+
+  it("só reserva follow-up depois de 24h do primeiro contato e nunca duas vezes", async () => {
+    const cedo = await leadContatado(23);
+    const vencido = await leadContatado(25);
+    const lote = await claimFup();
+    expect(lote.map((l) => [l.lead_id, l.etapa, l.tentativas])).toEqual([[vencido.lead, 1, 1]]);
+    expect(lote[0].whatsapp_access_token).toBe("token");
+    expect(await claimFup()).toHaveLength(0); // reservado
+    expect((await estado(cedo.lead)).cadencia_etapa).toBe(0);
+  });
+
+  it("percorre 24h → 48h → 72h → 96h (encerramento) e conclui o ciclo", async () => {
+    const { lead, camp } = await leadContatado(97);
+    for (const etapa of [1, 2, 3, 4]) {
+      // Simula a passagem do tempo desde o follow-up anterior.
+      await db.query(
+        "update public.leads_outbound set cadencia_ultimo_envio_em = now() - interval '25 hours' where id = $1 and cadencia_etapa > 0",
+        [lead],
+      );
+      const [l] = await claimFup();
+      expect(l.etapa).toBe(etapa);
+      expect((await enviado(lead, etapa)).ok).toBe(true);
+    }
+    expect(await estado(lead)).toMatchObject({ cadencia_etapa: 4, cadencia_encerrada_motivo: "concluida", cadencia_reservado_em: null });
+    expect(await claimFup()).toHaveLength(0);
+
+    const hist = await todos<{ autor: string; direcao: string }>(
+      "select autor, direcao from public.mensagens_inbox where lead_id = $1",
+      [lead],
+    );
+    expect(hist).toHaveLength(4);
+    expect(hist.every((m) => m.autor === "cadencia" && m.direcao === "saida")).toBe(true);
+    // Follow-ups não mexem nos contadores da campanha.
+    expect(await contadores(camp)).toMatchObject({ enviados: 1, respondidos: 0 });
+  });
+
+  it("não acumula follow-ups atrasados: o próximo exige 24h desde o anterior", async () => {
+    const { lead } = await leadContatado(100); // já passou do prazo das etapas 1..4
+    expect((await claimFup()).map((l) => l.etapa)).toEqual([1]);
+    await enviado(lead, 1);
+    expect(await claimFup()).toHaveLength(0);
+  });
+
+  it("qualquer resposta interrompe a cadência imediatamente, inclusive em outra campanha", async () => {
+    const a = await leadContatado(30);
+    await db.query("select * from public.registrar_mensagem_entrada($1, $2, 'oi', 'in.a', now(), null)", [a.org, a.lead]);
+    expect((await estado(a.lead)).cadencia_encerrada_motivo).toBe("resposta");
+
+    // Mesmo telefone respondeu em outra campanha da mesma organização.
+    const camp2 = await criarCampanha(a.org, { template_nome: PRIMEIRO_CONTATO });
+    const tel = (await um<{ t: string }>("select telefone_e164 as t from public.leads_outbound where id = $1", [a.lead])).t;
+    const outro = (
+      await um<{ id: string }>(
+        `insert into public.leads_outbound (organizacao_id, campanha_id, nome, telefone_e164, status, wamid, enviado_em)
+         values ($1, $2, 'x', $3, 'entregue', 'wamid.outro', now() - interval '30 hours') returning id`,
+        [a.org, camp2, tel],
+      )
+    ).id;
+    expect(await claimFup()).toHaveLength(0);
+    expect((await estado(outro)).cadencia_encerrada_motivo).toBeNull();
+  });
+
+  it("resposta durante o envio preserva o motivo 'resposta'", async () => {
+    const { org, lead } = await leadContatado(25);
+    await claimFup();
+    await db.query("select * from public.registrar_mensagem_entrada($1, $2, 'oi', 'in.r', now(), null)", [org, lead]);
+    expect((await enviado(lead, 1)).ok).toBe(true);
+    expect(await estado(lead)).toMatchObject({ cadencia_etapa: 1, cadencia_encerrada_motivo: "resposta" });
+  });
+
+  it("opt-out (inclusive pela IA) bloqueia e encerra a cadência", async () => {
+    const { org, lead } = await leadContatado(25);
+    const tel = (await um<{ t: string }>("select telefone_e164 as t from public.leads_outbound where id = $1", [lead])).t;
+    await db.query("select public.registrar_optout($1, $2, 'agente_ia')", [org, tel]);
+    expect(await estado(lead)).toMatchObject({ cadencia_encerrada_motivo: "optout" });
+    expect(await claimFup()).toHaveLength(0);
+  });
+
+  it("ignora campanhas com outro template, pausadas ou leads com falha de entrega", async () => {
+    await leadContatado(30, { template_nome: "prospeccao_v1" });
+    await leadContatado(30, { status: "pausada" });
+    const falhou = await leadContatado(30);
+    await db.query("update public.leads_outbound set status = 'falhou' where id = $1", [falhou.lead]);
+    expect(await claimFup()).toHaveLength(0);
+  });
+
+  it("liberar_followups e reservas órfãs devolvem o lead para a próxima execução", async () => {
+    const { lead } = await leadContatado(25);
+    await claimFup();
+    await db.query("select public.liberar_followups($1::uuid[], true)", [[lead]]);
+    const [l] = await claimFup();
+    expect(l.tentativas).toBe(1); // estornou a tentativa anterior
+
+    await db.query("update public.leads_outbound set cadencia_reservado_em = now() - interval '20 minutes' where id = $1", [lead]);
+    expect((await claimFup()).map((x) => x.tentativas)).toEqual([2]);
+  });
+
+  it("registrar_mensagem_entrada com IA: não reserva handoff; com IA pausada, volta ao handoff", async () => {
+    const { org, lead } = await leadContatado(1);
+    const entrada = (wamid: string) =>
+      um<{ duplicada: boolean; handoff: boolean; atender_com_ia: boolean }>(
+        "select * from public.registrar_mensagem_entrada($1, $2, 'oi', $3, now(), null, true)",
+        [org, lead, wamid],
+      );
+    expect(await entrada("ia.1")).toEqual({ duplicada: false, handoff: false, atender_com_ia: true });
+    await db.query("update public.leads_outbound set ia_pausada = true where id = $1", [lead]);
+    expect(await entrada("ia.2")).toEqual({ duplicada: false, handoff: true, atender_com_ia: false });
+    const m = await um<{ autor: string }>("select autor from public.mensagens_inbox where wamid = 'ia.1'");
+    expect(m.autor).toBe("lead");
+  });
+
+  it("status 'failed' de um follow-up devolve o lead para aplicar opt-out automático", async () => {
+    const { org, lead } = await leadContatado(25);
+    await claimFup();
+    await enviado(lead, 1, "wamid.fup.falhou");
+    const r = await todos<{ lead_id: string }>(
+      "select * from public.registrar_status_whatsapp($1, 'wamid.fup.falhou', 'failed', now(), '131050', 'x')",
+      [org],
+    );
+    expect(r.map((x) => x.lead_id)).toEqual([lead]);
+    // O status do primeiro contato não é alterado por falha do follow-up.
+    const l = await um<{ status: string }>("select status from public.leads_outbound where id = $1", [lead]);
+    expect(l.status).toBe("entregue");
   });
 });

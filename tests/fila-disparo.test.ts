@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { processarFila } from "../supabase/functions/processar-fila-disparo/handler.ts";
-import type { LeadReservado } from "@shared/tipos.ts";
+import type { FollowupReservado, LeadReservado } from "@shared/tipos.ts";
 import { RepositorioMemoria } from "./helpers/repositorio-memoria";
 
 const TOKEN = "t".repeat(40);
@@ -119,5 +119,102 @@ describe("processar-fila-disparo", () => {
     await executar(repo, fetchFn);
     expect(fetchFn).not.toHaveBeenCalled();
     expect(repo.chamadas.find((c) => c.metodo === "marcarFalha")?.args[1]).toBe("mapeamento_invalido");
+  });
+
+  it("grava o template do primeiro contato no histórico do lead", async () => {
+    const repo = new RepositorioMemoria();
+    repo.lote = [reservado("l1", { template_nome: "execucao_fiscal_contato_v8", variaveis_mapeamento: ["empresa"] })];
+    await executar(repo, vi.fn().mockResolvedValue(respostaMeta(200, { messages: [{ id: "wamid.ok" }] })));
+    expect(repo.chamadas.find((c) => c.metodo === "registrarSaida")?.args[0]).toEqual({
+      organizacaoId: "org-1",
+      leadId: "l1",
+      campanhaId: "camp-1",
+      conteudo: "[Template execucao_fiscal_contato_v8: Primeiro contato ativo.] empresa=ACME",
+      wamid: "wamid.ok",
+      autor: "campanha",
+      templateNome: "execucao_fiscal_contato_v8",
+    });
+  });
+});
+
+function followup(id: string, dados: Partial<FollowupReservado> = {}): FollowupReservado {
+  return {
+    lead_id: id,
+    organizacao_id: "org-1",
+    campanha_id: "camp-1",
+    nome: "Maria Silva",
+    telefone_e164: "5565999991234",
+    empresa: "ACME",
+    segmento: null,
+    dados_extras: {},
+    etapa: 1,
+    tentativas: 1,
+    whatsapp_phone_number_id: "1111111111",
+    whatsapp_access_token: "token",
+    ...dados,
+  };
+}
+
+describe("processar-fila-disparo — cadência de follow-up", () => {
+  it.each([
+    [1, "tributario_followup_24h_v2"],
+    [2, "tributario_followup_48h_v2"],
+    [3, "tributario_followup_72h_v2"],
+    [4, "tributario_encerramento_v2"],
+  ])("etapa %i envia %s com o primeiro nome e avança a cadência", async (etapa, template) => {
+    const repo = new RepositorioMemoria();
+    repo.followups = [followup("f1", { etapa })];
+    const fetchFn = vi.fn().mockResolvedValue(respostaMeta(200, { messages: [{ id: "wamid.fup" }] }));
+    const corpo = await (await executar(repo, fetchFn)).json();
+
+    expect(corpo.followups).toEqual({ reservados: 1, enviados: 1, falhas: 0, devolvidos_fila: 0 });
+    const enviado = JSON.parse(fetchFn.mock.calls[0][1].body);
+    expect(enviado.template).toEqual({
+      name: template,
+      language: { code: "pt_BR" },
+      components: [{ type: "body", parameters: [{ type: "text", text: "Maria" }] }],
+    });
+    expect(repo.chamadas.find((c) => c.metodo === "registrarFollowupEnviado")?.args[0]).toMatchObject({
+      leadId: "f1",
+      etapa,
+      wamid: "wamid.fup",
+      templateNome: template,
+    });
+  });
+
+  it("usa só a capacidade que sobrou depois do primeiro contato", async () => {
+    const repo = new RepositorioMemoria();
+    repo.lote = [reservado("l1"), reservado("l2")];
+    await executar(repo, vi.fn().mockResolvedValue(respostaMeta(200, { messages: [{ id: "w" }] })));
+    expect(repo.chamadas).toContainEqual({ metodo: "reservarFollowups", args: [58] });
+  });
+
+  it("rate limit no primeiro contato segura os follow-ups do mesmo número sem consumir tentativa", async () => {
+    const repo = new RepositorioMemoria();
+    repo.lote = [reservado("l1")];
+    repo.followups = [followup("f1"), followup("f2", { whatsapp_phone_number_id: "2222222222", campanha_id: "camp-9" })];
+    const fetchFn = vi.fn(async (url: string) =>
+      url.includes("1111111111")
+        ? respostaMeta(400, { error: { code: 130429, message: "Rate limit hit" } })
+        : respostaMeta(200, { messages: [{ id: "wamid.f2" }] })
+    );
+    const corpo = await (await executar(repo, fetchFn as unknown as typeof fetch)).json();
+    expect(fetchFn).toHaveBeenCalledTimes(2); // l1 (rate limit) e f2 (outro número)
+    expect(corpo.followups).toMatchObject({ enviados: 1, devolvidos_fila: 1 });
+    expect(repo.chamadas).toContainEqual({ metodo: "liberarFollowups", args: [["f1"], true] });
+  });
+
+  it("erro do destinatário encerra a cadência; erro transitório devolve com tentativa", async () => {
+    const repo = new RepositorioMemoria();
+    repo.followups = [followup("f1"), followup("f2"), followup("f3", { tentativas: 3 })];
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValueOnce(respostaMeta(400, { error: { code: 131026, message: "Undeliverable" } }))
+      .mockResolvedValueOnce(respostaMeta(503, {}))
+      .mockResolvedValueOnce(respostaMeta(503, {}));
+    const corpo = await (await executar(repo, fetchFn)).json();
+    expect(corpo.followups).toMatchObject({ falhas: 2, devolvidos_fila: 1 });
+    expect(repo.chamadas.filter((c) => c.metodo === "encerrarCadenciaPorFalha").map((c) => c.args[0])).toEqual(["f1", "f3"]);
+    expect(repo.chamadas).toContainEqual({ metodo: "liberarFollowups", args: [["f2"], false] });
   });
 });

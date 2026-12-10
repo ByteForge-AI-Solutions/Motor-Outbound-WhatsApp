@@ -74,6 +74,7 @@ describe("webhook-whatsapp-meta", () => {
     expect(url).toBe("https://crm.exemplo.com/hook");
     expect(init.headers["x-outbound-webhook-token"]).toBe("crm-token");
     expect(JSON.parse(init.body)).toEqual({
+      lead_id: lead.id,
       nome: "Maria",
       telefone: "5565999991234",
       empresa: "ACME",
@@ -81,6 +82,17 @@ describe("webhook-whatsapp-meta", () => {
       campanha_nome: "Revisão INSS",
       primeira_resposta: "Tenho interesse, me liguem",
       dados_extras: { cidade: "Cuiabá" },
+      origem: "resposta_lead",
+      resumo_qualificacao: null,
+      historico: [
+        {
+          direcao: "entrada",
+          autor: "lead",
+          template_nome: null,
+          conteudo: "Tenho interesse, me liguem",
+          created_at: expect.any(String),
+        },
+      ],
     });
   });
 
