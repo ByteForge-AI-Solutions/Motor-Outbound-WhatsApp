@@ -2,6 +2,10 @@ import { z } from "zod";
 import { NOMES_TEMPLATES } from "./catalogo-templates.ts";
 
 const HORA = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+
+export const HORARIO_INICIO_PADRAO = "07:00";
+export const HORARIO_FIM_PADRAO = "22:00";
+export const DIAS_SEMANA_PADRAO: readonly number[] = [1, 2, 3, 4, 5, 6, 7];
 const CAMPO_MAPEAMENTO = /^(nome|primeiro_nome|empresa|segmento|telefone|extras\.[A-Za-z0-9_]{1,64}|fixo:.{1,200})$/;
 
 export const itemMapeamentoSchema = z.union([
@@ -21,14 +25,17 @@ export const novaCampanhaSchema = z
     variaveis_mapeamento: z.array(itemMapeamentoSchema).max(20).default([]),
     limite_diario: z.number().int().min(1).max(100000).default(250),
     lote_por_minuto: z.number().int().min(1).max(120).default(15),
-    horario_inicio: z.string().regex(HORA).default("08:30"),
-    horario_fim: z.string().regex(HORA).default("18:00"),
+    // Janela no fuso America/Cuiaba (aplicada em claim_lote_disparo / claim_followups_cadencia).
+    // horario_fim é exclusivo: com 22:00 o último envio ocorre às 21:59.
+    // Ausente ou null => padrão 07:00–22:00, segunda a domingo (ISO: 1=seg … 7=dom).
+    horario_inicio: z.string().regex(HORA).nullish().transform((v) => v ?? HORARIO_INICIO_PADRAO),
+    horario_fim: z.string().regex(HORA).nullish().transform((v) => v ?? HORARIO_FIM_PADRAO),
     dias_semana: z
       .array(z.number().int().min(1).max(7))
       .min(1)
       .max(7)
-      .default([1, 2, 3, 4, 5])
-      .transform((d) => [...new Set(d)].sort()),
+      .nullish()
+      .transform((d) => (d ? [...new Set(d)].sort((a, b) => a - b) : [...DIAS_SEMANA_PADRAO])),
     handoff_automatico: z.boolean().default(true),
   })
   .strict()

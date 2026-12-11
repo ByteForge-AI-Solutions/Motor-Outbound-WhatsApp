@@ -9,6 +9,7 @@ const lerMigracao = (arquivo: string) =>
   readFileSync(fileURLToPath(new URL(`../../supabase/migrations/${arquivo}`, import.meta.url)), "utf8");
 const MIGRACAO = lerMigracao("001_motor_outbound_multitenant.sql");
 const MIGRACAO_002 = lerMigracao("002_catalogo_cadencia_agente_ia.sql");
+const MIGRACAO_003 = lerMigracao("003_janela_disparo_padrao.sql");
 const HASH = "a".repeat(64);
 
 let db: PGlite;
@@ -94,6 +95,8 @@ beforeAll(async () => {
   await db.exec(MIGRACAO); // idempotente
   await db.exec(MIGRACAO_002);
   await db.exec(MIGRACAO_002); // idempotente
+  await db.exec(MIGRACAO_003);
+  await db.exec(MIGRACAO_003); // idempotente
 }, 60_000);
 
 beforeEach(async () => {
@@ -490,5 +493,21 @@ describe("cadência de follow-up e agente de IA (migração 002)", () => {
     // O status do primeiro contato não é alterado por falha do follow-up.
     const l = await um<{ status: string }>("select status from public.leads_outbound where id = $1", [lead]);
     expect(l.status).toBe("entregue");
+  });
+});
+
+describe("janela de disparo padrão (migração 003)", () => {
+  it("campanhas.horario_inicio/horario_fim/dias_semana padrão = 07:00, 22:00 e seg–dom", async () => {
+    const cols = await todos<{ column_name: string; column_default: string }>(
+      `select column_name, column_default from information_schema.columns
+        where table_schema = 'public' and table_name = 'campanhas'
+          and column_name in ('horario_inicio','horario_fim','dias_semana')
+        order by column_name`,
+    );
+    expect(Object.fromEntries(cols.map((c) => [c.column_name, c.column_default]))).toEqual({
+      dias_semana: "'{1,2,3,4,5,6,7}'::integer[]",
+      horario_fim: "'22:00:00'::time without time zone",
+      horario_inicio: "'07:00:00'::time without time zone",
+    });
   });
 });
