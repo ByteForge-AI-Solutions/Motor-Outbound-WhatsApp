@@ -1,5 +1,9 @@
 // Agente conversacional (OpenAI Chat Completions + tool calling) que faz o
 // atendimento inicial dos leads que respondem dentro da janela de 24h.
+//
+// Com a agenda do CRM disponível, o agente consulta horários livres reais
+// (consultar_horarios_disponiveis), oferece opções ao lead e marca a reunião
+// com o advogado (agendar_reuniao_advogado) antes de registrar o turno.
 
 import { z } from "zod";
 import { primeiroNome } from "./catalogo-templates.ts";
@@ -7,12 +11,17 @@ import type { LeadComCampanha, MensagemInbox } from "./tipos.ts";
 
 export const MODELO_AGENTE_PADRAO = "gpt-4o-mini";
 export const URL_OPENAI_CHAT = "https://api.openai.com/v1/chat/completions";
+export const FUSO_AGENTE = "America/Cuiaba";
 const NOME_FERRAMENTA = "registrar_turno";
+export const FERRAMENTA_CONSULTAR_HORARIOS = "consultar_horarios_disponiveis";
+export const FERRAMENTA_AGENDAR_REUNIAO = "agendar_reuniao_advogado";
 const MAX_MENSAGENS_CONTEXTO = 30;
 const MAX_CARACTERES_MENSAGEM = 1500;
 const MAX_CARACTERES_RESPOSTA = 700;
+/** Chamadas à OpenAI por turno (consultas/agendamento + registro final). */
+const MAX_PASSOS_FERRAMENTAS = 5;
 
-export type ClassificacaoTurno = "continuar" | "opt_out" | "encaminhar_crm";
+export type ClassificacaoTurno = "continuar" | "opt_out" | "encaminhar_crm" | "reuniao_agendada";
 
 export interface TurnoAgente {
   resposta: string;
@@ -23,9 +32,38 @@ export interface TurnoAgente {
 
 const turnoSchema = z.object({
   resposta: z.string().trim().min(1),
-  classificacao: z.enum(["continuar", "opt_out", "encaminhar_crm"]),
+  classificacao: z.enum(["continuar", "opt_out", "encaminhar_crm", "reuniao_agendada"]),
   responsavel_tributario: z.enum(["sim", "nao", "indefinido"]),
   resumo_qualificacao: z.string().trim().nullable(),
+});
+
+export type TurnoDoDia = "manha" | "tarde" | "noite";
+
+export interface ArgsConsultaHorarios {
+  /** AAAA-MM-DD (Cuiabá): só horários a partir desta data. */
+  a_partir_de: string | null;
+  turno: TurnoDoDia | null;
+}
+
+export interface ArgsAgendamento {
+  /** Valor exato do campo `inicio` de um horário retornado pela consulta. */
+  data_hora_inicio: string;
+  resumo_conversa: string;
+}
+
+/** Executores das ferramentas de agenda; o resultado volta para o modelo como JSON. */
+export interface FerramentasAgenda {
+  consultarHorarios(args: ArgsConsultaHorarios): Promise<Record<string, unknown>>;
+  agendarReuniao(args: ArgsAgendamento): Promise<Record<string, unknown>>;
+}
+
+const consultaSchema = z.object({
+  a_partir_de: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().catch(null),
+  turno: z.enum(["manha", "tarde", "noite"]).nullable().catch(null),
+});
+const agendamentoSchema = z.object({
+  data_hora_inicio: z.string().trim().min(1).max(40),
+  resumo_conversa: z.string().trim().max(4000).catch(""),
 });
 
 export interface ContextoAgente {
@@ -33,19 +71,38 @@ export interface ContextoAgente {
   escritorio: string;
   lead: Pick<LeadComCampanha, "nome" | "empresa">;
   mensagens: MensagemInbox[];
+  /** Momento atual, para o agente entender "amanhã", "sexta" etc. no fuso de Cuiabá. */
+  agora?: Date;
+  /** Agenda do CRM; sem ela, o agente só encaminha o lead para o advogado chamar. */
+  agenda?: FerramentasAgenda;
 }
+
+const fmtAgora = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: FUSO_AGENTE,
+  weekday: "long",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
 
 export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): string {
   const contato = primeiroNome(ctx.lead.nome) || "o contato";
   const empresa = ctx.lead.empresa?.trim();
-  return [
+  const comAgenda = Boolean(ctx.agenda);
+  const linhas = [
     `Você é ${ctx.nomeAgente}, atendente do escritório ${ctx.escritorio}. Você conversa pelo WhatsApp com pessoas de empresas que receberam uma mensagem do escritório sobre execução fiscal e questões tributárias.`,
     `Contato atual: ${contato}${empresa ? `, da empresa ${empresa}` : ""}.`,
+    ...(ctx.agora ? [`Agora: ${fmtAgora.format(ctx.agora)} (horário de Cuiabá).`] : []),
     "",
     "Objetivo da conversa:",
     "1. Confirmar se a pessoa é quem cuida da parte tributária/fiscal da empresa (ou descobrir quem cuida).",
     "2. Tirar dúvidas básicas sobre o contato e sobre como o escritório atua, sem emitir parecer jurídico.",
-    "3. Encaminhar para uma conversa com um dos advogados do escritório.",
+    comAgenda
+      ? "3. Agendar uma reunião com um dos advogados do escritório, em um horário livre real da agenda."
+      : "3. Encaminhar para uma conversa com um dos advogados do escritório.",
     "",
     "Como escrever:",
     "- Mensagens curtas de WhatsApp: 1 a 3 frases, em português do Brasil, com tom natural, educado e direto.",
@@ -55,16 +112,49 @@ export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): str
     "- Não invente informações sobre o escritório, preços, nomes de advogados, processos ou débitos.",
     "- Se a mensagem for áudio, imagem ou outro anexo (aparece como [audio], [image] etc.), peça com gentileza que a pessoa escreva em texto.",
     '- Linhas entre colchetes como "[Template ...]" resumem mensagens que o escritório já enviou. Nunca escreva nesse formato.',
+  ];
+
+  if (comAgenda) {
+    linhas.push(
+      "",
+      "Agendamento com o advogado:",
+      `- Assim que a pessoa confirmar que é a responsável pela parte tributária/fiscal ou demonstrar interesse em conversar, chame ${FERRAMENTA_CONSULTAR_HORARIOS} e ofereça de 2 a 3 opções próximas, citando dia, data e hora como no campo exibicao (horário de Cuiabá). Não encerre a conversa nem diga que o advogado vai chamar depois.`,
+      "- Nunca invente, arredonde ou altere horários: ofereça somente horários retornados pela ferramenta.",
+      `- Se a pessoa pedir outro dia, data ou turno, chame ${FERRAMENTA_CONSULTAR_HORARIOS} de novo com a_partir_de (AAAA-MM-DD) e/ou turno (manha, tarde, noite) e ofereça alternativas compatíveis.`,
+      `- Quando a pessoa escolher e confirmar um dos horários, chame ${FERRAMENTA_AGENDAR_REUNIAO} com data_hora_inicio igual ao campo inicio desse horário. Se o resultado da consulta com esse horário não estiver nesta resposta (ele foi oferecido numa mensagem anterior), chame ${FERRAMENTA_CONSULTAR_HORARIOS} antes, com a_partir_de na data escolhida, para obter o inicio exato. Se a escolha estiver ambígua, pergunte antes de agendar.`,
+      `- Só confirme a reunião depois que ${FERRAMENTA_AGENDAR_REUNIAO} retornar ok: true. Na resposta, informe o dia e o horário (campo exibicao) e o nome do advogado (campo advogado_nome) retornados por ela.`,
+      `- Se ${FERRAMENTA_AGENDAR_REUNIAO} disser que o horário ficou indisponível, consulte de novo e ofereça outras opções.`,
+      "- Se a agenda não responder, não houver horário livre ou nenhum horário servir depois de oferecer alternativas, avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.",
+    );
+  }
+
+  linhas.push(
     "",
-    `Sempre chame a ferramenta ${NOME_FERRAMENTA}. Classificação do turno:`,
+    `Sempre termine chamando a ferramenta ${NOME_FERRAMENTA}. Classificação do turno:`,
     '- "opt_out": a pessoa pede para parar, sair ou não receber mais mensagens, diz que não tem interesse ou que é engano/número errado. Responda com uma despedida curta e educada, sem insistir.',
-    '- "encaminhar_crm": a pessoa confirma que é a responsável pela parte tributária, demonstra interesse ou pede para falar ou agendar com um advogado. Agradeça e avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.',
-    '- "continuar": qualquer outro caso. Responda e conduza a conversa para o objetivo.',
-    'resumo_qualificacao: só quando a classificação for "encaminhar_crm" (caso contrário, null). Em 1 a 3 frases para o advogado: quem é a pessoa, se cuida do tributário, o interesse demonstrado e as dúvidas levantadas.',
-  ].join("\n");
+  );
+  if (comAgenda) {
+    linhas.push(
+      `- "reuniao_agendada": somente quando ${FERRAMENTA_AGENDAR_REUNIAO} retornou ok: true nesta resposta. Confirme a reunião com dia, horário de Cuiabá e nome do advogado.`,
+      '- "encaminhar_crm": a agenda falhou ou não tem horário livre, nenhum horário oferecido serviu, ou a pessoa prefere que o advogado entre em contato sem marcar horário agora. Agradeça e avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.',
+      '- "continuar": qualquer outro caso, inclusive quando você estiver oferecendo horários ou aguardando a escolha. Responda e conduza a conversa para o objetivo.',
+      'resumo_qualificacao: só quando a classificação for "encaminhar_crm" ou "reuniao_agendada" (caso contrário, null). Em 1 a 3 frases para o advogado: quem é a pessoa, se cuida do tributário, o interesse demonstrado e as dúvidas levantadas.',
+    );
+  } else {
+    linhas.push(
+      '- "encaminhar_crm": a pessoa confirma que é a responsável pela parte tributária, demonstra interesse ou pede para falar ou agendar com um advogado. Agradeça e avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.',
+      '- "continuar": qualquer outro caso. Responda e conduza a conversa para o objetivo.',
+      'resumo_qualificacao: só quando a classificação for "encaminhar_crm" (caso contrário, null). Em 1 a 3 frases para o advogado: quem é a pessoa, se cuida do tributário, o interesse demonstrado e as dúvidas levantadas.',
+    );
+  }
+  return linhas.join("\n");
 }
 
-type MensagemChat = { role: "system" | "user" | "assistant"; content: string };
+type ChamadaFerramenta = { id: string; type: "function"; function: { name: string; arguments: string } };
+type MensagemChat =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: ChamadaFerramenta[] }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 export function montarMensagensChat(ctx: ContextoAgente): MensagemChat[] {
   const historico = ctx.mensagens.slice(-MAX_MENSAGENS_CONTEXTO).map<MensagemChat>((m) => ({
@@ -86,7 +176,7 @@ const FERRAMENTA = {
       required: ["resposta", "classificacao", "responsavel_tributario", "resumo_qualificacao"],
       properties: {
         resposta: { type: "string", description: "Mensagem de WhatsApp a enviar ao contato (1 a 3 frases curtas)." },
-        classificacao: { type: "string", enum: ["continuar", "opt_out", "encaminhar_crm"] },
+        classificacao: { type: "string", enum: ["continuar", "opt_out", "encaminhar_crm", "reuniao_agendada"] },
         responsavel_tributario: {
           type: "string",
           enum: ["sim", "nao", "indefinido"],
@@ -94,7 +184,58 @@ const FERRAMENTA = {
         },
         resumo_qualificacao: {
           type: ["string", "null"],
-          description: "Resumo para o advogado quando classificacao = encaminhar_crm; caso contrário null.",
+          description: "Resumo para o advogado quando classificacao = encaminhar_crm ou reuniao_agendada; caso contrário null.",
+        },
+      },
+    },
+  },
+} as const;
+
+const FERRAMENTA_CONSULTAR = {
+  type: "function",
+  function: {
+    name: FERRAMENTA_CONSULTAR_HORARIOS,
+    description:
+      "Consulta os próximos horários livres reais na agenda dos advogados do escritório (fuso de Cuiabá). Use antes de oferecer horários e antes de agendar.",
+    strict: true,
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["a_partir_de", "turno"],
+      properties: {
+        a_partir_de: {
+          type: ["string", "null"],
+          description: "Data AAAA-MM-DD (Cuiabá) a partir da qual buscar, quando a pessoa pedir um dia específico; senão null.",
+        },
+        turno: {
+          type: ["string", "null"],
+          enum: ["manha", "tarde", "noite", null],
+          description: "Turno pedido pela pessoa (manha: antes das 12h; tarde: 12h-18h; noite: depois das 18h); senão null.",
+        },
+      },
+    },
+  },
+} as const;
+
+const FERRAMENTA_AGENDAR = {
+  type: "function",
+  function: {
+    name: FERRAMENTA_AGENDAR_REUNIAO,
+    description:
+      "Marca a reunião do contato com o advogado no horário escolhido e confirmado pela pessoa. Retorna dia/horário (exibicao) e o nome do advogado.",
+    strict: true,
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["data_hora_inicio", "resumo_conversa"],
+      properties: {
+        data_hora_inicio: {
+          type: "string",
+          description: "Valor exato do campo inicio do horário escolhido (ex.: 2026-12-14T08:00:00-04:00).",
+        },
+        resumo_conversa: {
+          type: "string",
+          description: "Resumo de 1 a 3 frases para o advogado: quem é a pessoa, se cuida do tributário, interesse e dúvidas.",
         },
       },
     },
@@ -103,11 +244,15 @@ const FERRAMENTA = {
 
 export type ResultadoAgente = { ok: true; turno: TurnoAgente } | { ok: false; motivo: string };
 
-export async function gerarTurnoAgente(
+type RespostaChat = {
+  choices?: Array<{ message?: { content?: string | null; tool_calls?: ChamadaFerramenta[] } }>;
+};
+
+async function chamarOpenAI(
   fetchFn: typeof fetch,
   opcoes: { apiKey: string; modelo?: string; timeoutMs?: number },
-  ctx: ContextoAgente,
-): Promise<ResultadoAgente> {
+  corpo: Record<string, unknown>,
+): Promise<{ ok: true; corpo: RespostaChat } | { ok: false; motivo: string }> {
   let resp: Response;
   try {
     resp = await fetchFn(URL_OPENAI_CHAT, {
@@ -117,42 +262,36 @@ export async function gerarTurnoAgente(
         model: opcoes.modelo ?? MODELO_AGENTE_PADRAO,
         temperature: 0.4,
         max_tokens: 500,
-        messages: montarMensagensChat(ctx),
-        tools: [FERRAMENTA],
-        tool_choice: { type: "function", function: { name: NOME_FERRAMENTA } },
         parallel_tool_calls: false,
+        ...corpo,
       }),
       signal: AbortSignal.timeout(opcoes.timeoutMs ?? 20_000),
     });
   } catch (e) {
     return { ok: false, motivo: `Falha de rede na OpenAI: ${(e as Error).message}` };
   }
-
-  let corpo: unknown = null;
+  let json: unknown = null;
   try {
-    corpo = await resp.json();
+    json = await resp.json();
   } catch {
-    corpo = null;
+    json = null;
   }
   if (!resp.ok) {
-    const mensagem = (corpo as { error?: { message?: string } } | null)?.error?.message ?? "";
+    const mensagem = (json as { error?: { message?: string } } | null)?.error?.message ?? "";
     return { ok: false, motivo: `OpenAI respondeu HTTP ${resp.status} ${mensagem}`.trim().slice(0, 300) };
   }
+  return { ok: true, corpo: (json ?? {}) as RespostaChat };
+}
 
-  const chamada = (corpo as {
-    choices?: Array<{ message?: { tool_calls?: Array<{ function?: { name?: string; arguments?: string } }> } }>;
-  } | null)?.choices?.[0]?.message?.tool_calls?.find((t) => t.function?.name === NOME_FERRAMENTA);
-  if (!chamada?.function?.arguments) return { ok: false, motivo: "OpenAI não retornou a chamada de ferramenta" };
-
-  let argumentos: unknown;
+function lerTurno(argumentos: string): ResultadoAgente {
+  let bruto: unknown;
   try {
-    argumentos = JSON.parse(chamada.function.arguments);
+    bruto = JSON.parse(argumentos);
   } catch {
     return { ok: false, motivo: "Argumentos da ferramenta não são JSON válido" };
   }
-  const r = turnoSchema.safeParse(argumentos);
+  const r = turnoSchema.safeParse(bruto);
   if (!r.success) return { ok: false, motivo: "Saída estruturada da OpenAI fora do formato esperado" };
-
   return {
     ok: true,
     turno: {
@@ -163,8 +302,100 @@ export async function gerarTurnoAgente(
   };
 }
 
+async function executarFerramenta(agenda: FerramentasAgenda, chamada: ChamadaFerramenta): Promise<Record<string, unknown>> {
+  let bruto: unknown;
+  try {
+    bruto = JSON.parse(chamada.function.arguments || "{}");
+  } catch {
+    return { ok: false, erro: "Argumentos inválidos (JSON)." };
+  }
+  try {
+    if (chamada.function.name === FERRAMENTA_CONSULTAR_HORARIOS) {
+      return await agenda.consultarHorarios(consultaSchema.parse(bruto ?? {}));
+    }
+    if (chamada.function.name === FERRAMENTA_AGENDAR_REUNIAO) {
+      const r = agendamentoSchema.safeParse(bruto);
+      if (!r.success) return { ok: false, erro: "Informe data_hora_inicio com o campo inicio do horário escolhido." };
+      return await agenda.agendarReuniao(r.data);
+    }
+  } catch (e) {
+    return { ok: false, erro: `Falha ao executar a ferramenta: ${(e as Error).message}`.slice(0, 300) };
+  }
+  return { ok: false, erro: `Ferramenta desconhecida: ${chamada.function.name}` };
+}
+
+export async function gerarTurnoAgente(
+  fetchFn: typeof fetch,
+  opcoes: { apiKey: string; modelo?: string; timeoutMs?: number },
+  ctx: ContextoAgente,
+): Promise<ResultadoAgente> {
+  const mensagens = montarMensagensChat(ctx);
+
+  for (let passo = 0; passo < MAX_PASSOS_FERRAMENTAS; passo++) {
+    // No último passo (ou sem agenda), força o registro do turno.
+    const comAgenda = Boolean(ctx.agenda) && passo < MAX_PASSOS_FERRAMENTAS - 1;
+    const r = await chamarOpenAI(fetchFn, opcoes, {
+      messages: mensagens,
+      tools: comAgenda ? [FERRAMENTA, FERRAMENTA_CONSULTAR, FERRAMENTA_AGENDAR] : [FERRAMENTA],
+      tool_choice: comAgenda ? "required" : { type: "function", function: { name: NOME_FERRAMENTA } },
+    });
+    if (!r.ok) return r;
+
+    const mensagem = r.corpo.choices?.[0]?.message;
+    const chamadas = (mensagem?.tool_calls ?? []).filter((t) => t?.function?.name);
+    const registro = chamadas.find((t) => t.function.name === NOME_FERRAMENTA);
+    if (registro) {
+      if (!registro.function.arguments) return { ok: false, motivo: "OpenAI não retornou a chamada de ferramenta" };
+      return lerTurno(registro.function.arguments);
+    }
+    if (!ctx.agenda || chamadas.length === 0) return { ok: false, motivo: "OpenAI não retornou a chamada de ferramenta" };
+
+    mensagens.push({ role: "assistant", content: mensagem?.content ?? null, tool_calls: chamadas });
+    for (const chamada of chamadas) {
+      const resultado = await executarFerramenta(ctx.agenda, chamada);
+      mensagens.push({ role: "tool", tool_call_id: chamada.id, content: JSON.stringify(resultado) });
+    }
+  }
+  return { ok: false, motivo: "Agente excedeu o número de chamadas de ferramenta no turno" };
+}
+
 /** Despedida usada quando o opt-out é detectado por palavra-chave/botão, sem chamar a OpenAI. */
 export function despedidaOptout(nomeLead: string | null): string {
   const nome = primeiroNome(nomeLead);
   return `Tudo bem${nome ? `, ${nome}` : ""}! Não vamos mais te enviar mensagens. Obrigada pela atenção e um ótimo dia.`;
+}
+
+export interface ReuniaoConfirmada {
+  exibicao: string | null;
+  advogado_nome: string | null;
+  link_reuniao?: string | null;
+}
+
+/** Confirmação padrão da reunião, usada quando a resposta do modelo não traz os dados retornados pelo CRM. */
+export function confirmacaoReuniao(nomeLead: string | null, reuniao: ReuniaoConfirmada): string {
+  const nome = primeiroNome(nomeLead);
+  const quando = reuniao.exibicao ?? "o horário combinado";
+  const com = reuniao.advogado_nome ? `com ${reuniao.advogado_nome}` : "com um dos advogados do escritório";
+  const link = reuniao.link_reuniao ? ` O link da reunião é ${reuniao.link_reuniao}.` : "";
+  return `Perfeito${nome ? `, ${nome}` : ""}! Sua reunião ${com} está agendada para ${quando}.${link} Até lá!`;
+}
+
+/** A resposta do modelo cita a data, a hora e o advogado que o CRM confirmou? */
+export function respostaConfirmaReuniao(resposta: string, reuniao: ReuniaoConfirmada): boolean {
+  const texto = resposta.toLowerCase();
+  const exibicao = reuniao.exibicao ?? "";
+  const data = /\b(\d{2})\/(\d{2})\b/.exec(exibicao);
+  const hora = /\b(\d{2}):(\d{2})\b/.exec(exibicao);
+  if (!data || !hora) return false;
+  const dia = Number(data[1]);
+  const okData = texto.includes(data[0]) || new RegExp(`\\b${dia}/${data[2]}\\b`).test(texto);
+  const h = Number(hora[1]);
+  const okHora = texto.includes(hora[0]) ||
+    new RegExp(`\\b0?${h}(:${hora[2]}|h${hora[2] === "00" ? "" : hora[2]})`).test(texto);
+  const advogado = (reuniao.advogado_nome ?? "")
+    .toLowerCase()
+    .split(/\s+/)
+    .find((p) => p && !/^(dr|dra|doutor|doutora)\.?$/.test(p)) ?? "";
+  const okAdvogado = !advogado || texto.includes(advogado);
+  return okData && okHora && okAdvogado;
 }

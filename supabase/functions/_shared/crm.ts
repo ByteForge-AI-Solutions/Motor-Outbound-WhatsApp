@@ -36,6 +36,15 @@ export interface DestinoCrm {
 
 export type ResultadoHandoff = { ok: true } | { ok: false; motivo: string };
 
+/**
+ * dados_extras do lead como estão em leads_outbound (cópia rasa, todas as chaves), para o CRM
+ * aplicar o selo de área / tipo de caso na ficha. Valor que não é objeto vira {}.
+ */
+export function dadosExtrasDoLead(lead: { dados_extras: unknown }): Record<string, unknown> {
+  const extras = lead.dados_extras;
+  return extras && typeof extras === "object" && !Array.isArray(extras) ? { ...(extras as Record<string, unknown>) } : {};
+}
+
 export function montarPayloadHandoff(params: {
   lead: LeadComCampanha;
   mensagens: MensagemInbox[];
@@ -54,7 +63,7 @@ export function montarPayloadHandoff(params: {
     segmento: lead.segmento,
     campanha_nome: lead.campanha_nome,
     primeira_resposta: primeira,
-    dados_extras: lead.dados_extras ?? {},
+    dados_extras: dadosExtrasDoLead(lead),
     origem: params.origem,
     resumo_qualificacao: params.resumoQualificacao ?? null,
     historico: mensagens.map((m) => ({

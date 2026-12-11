@@ -75,7 +75,8 @@ async function cenario(opcoes: {
     nome: "Dias & Fernandes",
     whatsapp_phone_number_id: PNID,
     whatsapp_access_token: "token-meta",
-    crm_webhook_url: "https://crm.exemplo.com/receber-lead-outbound",
+    // Webhook numa Edge Function do Supabase e sem CRM_BASE_URL: agenda desligada (fluxo de encaminhamento).
+    crm_webhook_url: "https://crmref.supabase.co/functions/v1/receber-lead-outbound",
     crm_webhook_token: "crm-token",
     agente_ia_ativo: opcoes.agenteAtivo ?? true,
     agente_ia_escritorio: "Dias & Fernandes Advogados",
@@ -86,6 +87,7 @@ async function cenario(opcoes: {
     telefone_e164: "5565999991234",
     empresa: "ACME Ltda",
     wamid: "wamid.primeiro",
+    dados_extras: { tipo_caso: "tributario_execucao_fiscal", area_juridica: "tributario", cnpj_origem: "lista-dez" },
   });
 
   let wamidSeq = 0;
@@ -198,6 +200,8 @@ describe("agente Cláudia (OpenAI) no webhook", () => {
       origem: "agente_ia",
       resumo_qualificacao: "Maria cuida do fiscal da ACME e quer falar sobre a execução fiscal.",
       primeira_resposta: "Sou eu que cuido do fiscal, quero conversar",
+      // dados_extras do lead devolvidos integralmente (selo de área / tipo de caso no CRM).
+      dados_extras: { tipo_caso: "tributario_execucao_fiscal", area_juridica: "tributario", cnpj_origem: "lista-dez" },
       historico: [
         expect.objectContaining({ direcao: "entrada", autor: "lead" }),
         expect.objectContaining({ direcao: "saida", autor: "ia" }),

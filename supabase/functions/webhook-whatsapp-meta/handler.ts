@@ -1,4 +1,5 @@
-import { despedidaOptout, gerarTurnoAgente } from "../_shared/agente-ia.ts";
+import { confirmacaoReuniao, despedidaOptout, gerarTurnoAgente, respostaConfirmaReuniao } from "../_shared/agente-ia.ts";
+import { criarFerramentasAgenda, type RespostaAgendamentoCrm, resolverDestinoAgenda } from "../_shared/crm-agenda.ts";
 import { comparacaoSegura, validarAssinaturaMeta } from "../_shared/crypto.ts";
 import { enviarParaCrm, montarPayloadHandoff, type OrigemHandoff } from "../_shared/crm.ts";
 import { erro, json } from "../_shared/http.ts";
@@ -24,6 +25,12 @@ export interface DependenciasWebhook {
   /** OPENAI_API_KEY. Sem ela o agente fica desligado e vale o handoff direto ao CRM. */
   openaiApiKey?: string;
   openaiModelo?: string;
+  /**
+   * CRM_BASE_URL: URL base do CRM com as rotas /api/outbound/horarios-disponiveis e
+   * /api/outbound/agendar-reuniao, usada quando crm_webhook_url aponta para uma Edge Function
+   * do Supabase. Sem agenda resolvida, a Cláudia volta a só encaminhar o lead ao advogado.
+   */
+  crmBaseUrl?: string;
   graphVersion?: string;
   agora?: () => Date;
   /**
@@ -208,6 +215,16 @@ async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook)
   const historico = await repo.listarMensagens(org.id, ctx.lead.id);
   if (chegouMensagemMaisNova(historico, msg)) return;
 
+  const destinoAgenda = resolverDestinoAgenda(org, deps.crmBaseUrl);
+  const agenda = destinoAgenda
+    ? criarFerramentasAgenda({
+      fetchFn: deps.fetch,
+      destino: destinoAgenda,
+      lead: ctx.lead,
+      log: (m, d) => log(m, { organizacao_id: org.id, ...d }),
+    })
+    : undefined;
+
   const resultado = await gerarTurnoAgente(
     deps.fetch,
     { apiKey: deps.openaiApiKey!, modelo: deps.openaiModelo },
@@ -216,10 +233,14 @@ async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook)
       escritorio: org.agente_ia_escritorio || org.nome,
       lead: ctx.lead,
       mensagens: historico,
+      agora,
+      agenda,
     },
   );
+  // A reunião, se marcada, já está na agenda do advogado: o contato precisa ser avisado.
+  const reuniao = agenda?.agendamento() ?? null;
 
-  if (!resultado.ok) {
+  if (!resultado.ok && !reuniao) {
     // Sem IA, um humano assume: pausa o agente e entrega a conversa ao CRM.
     log("falha no agente de IA; encaminhando ao CRM", { organizacao_id: org.id, lead_id: ctx.lead.id, motivo: resultado.motivo });
     await encaminharAoCrm(ctx, deps, "falha_agente_ia", null);
@@ -231,8 +252,17 @@ async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook)
     repo.buscarLead(org.id, ctx.lead.id),
     repo.listarMensagens(org.id, ctx.lead.id),
   ]);
-  if (!atual || atual.ia_pausada || atual.status === "bloqueado_optout") return;
+  if (!atual || atual.status === "bloqueado_optout") return;
+
+  if (reuniao) {
+    const turno = resultado.ok ? resultado.turno : null;
+    await confirmarReuniao({ ...ctx, lead: atual }, deps, reuniao, turno?.resposta ?? null, turno?.resumo_qualificacao ?? null);
+    return;
+  }
+
+  if (atual.ia_pausada) return;
   if (chegouMensagemMaisNova(historicoAtual, msg)) return;
+  if (!resultado.ok) return; // inalcançável: sem reunião, a falha já foi tratada acima
 
   const { turno } = resultado;
   switch (turno.classificacao) {
@@ -245,10 +275,39 @@ async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook)
       await enviarTextoIa(ctx, deps, turno.resposta);
       await encaminharAoCrm({ ...ctx, lead: atual }, deps, "agente_ia", turno.resumo_qualificacao);
       break;
+    case "reuniao_agendada":
+      // O modelo diz que agendou, mas nenhuma reunião foi marcada: não confirma nada ao contato.
+      log("IA classificou reuniao_agendada sem agendamento; encaminhando ao CRM", { organizacao_id: org.id, lead_id: atual.id });
+      await encaminharAoCrm({ ...ctx, lead: atual }, deps, "falha_agente_ia", turno.resumo_qualificacao);
+      break;
     case "continuar":
       await enviarTextoIa(ctx, deps, turno.resposta);
       break;
   }
+}
+
+/**
+ * Reunião marcada no CRM: confirma ao contato com dia, horário de Cuiabá e advogado retornados pela
+ * API, pausa a IA (motivo reuniao_agendada) e envia histórico + resumo ao CRM.
+ */
+async function confirmarReuniao(
+  ctx: ContextoAtendimento,
+  deps: DependenciasWebhook,
+  reuniao: RespostaAgendamentoCrm,
+  respostaModelo: string | null,
+  resumo: string | null,
+): Promise<void> {
+  const texto = respostaModelo && respostaConfirmaReuniao(respostaModelo, reuniao)
+    ? respostaModelo
+    : confirmacaoReuniao(ctx.lead.nome, reuniao);
+  await enviarTextoIa(ctx, deps, texto);
+  await encaminharAoCrm(ctx, deps, "agente_ia", resumo, "reuniao_agendada");
+  deps.log?.("reunião agendada pela IA", {
+    organizacao_id: ctx.org.id,
+    lead_id: ctx.lead.id,
+    agenda_id: reuniao.agenda_id,
+    duplicado: reuniao.duplicado,
+  });
 }
 
 async function enviarTextoIa(ctx: ContextoAtendimento, deps: DependenciasWebhook, texto: string): Promise<boolean> {
@@ -285,9 +344,11 @@ async function encaminharAoCrm(
   deps: DependenciasWebhook,
   origem: OrigemHandoff,
   resumo: string | null,
+  motivoPausa?: string,
 ): Promise<void> {
   const { org, lead } = ctx;
-  const motivo = origem === "agente_ia" ? "encaminhado_crm" : origem === "falha_agente_ia" ? "falha_agente_ia" : "fora_da_janela";
+  const motivo = motivoPausa ??
+    (origem === "agente_ia" ? "encaminhado_crm" : origem === "falha_agente_ia" ? "falha_agente_ia" : "fora_da_janela");
   await deps.repo.pausarIa(org.id, lead.id, motivo, resumo);
   if (!(await deps.repo.reservarHandoff(org.id, lead.id))) return; // já estava no CRM
 

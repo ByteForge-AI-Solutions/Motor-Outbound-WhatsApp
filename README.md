@@ -53,7 +53,9 @@ supabase functions deploy webhook-whatsapp-meta --no-verify-jwt
 supabase functions deploy api-crm-bridge --no-verify-jwt
 ```
 Opcionais: `FILA_LOTE_MAXIMO` (padrão 60 envios por execução, somando primeiro contato e follow-ups),
-`CRM_ALLOWED_ORIGINS` (CORS, separado por vírgula) e `OPENAI_MODEL` (padrão `gpt-4o-mini`).
+`CRM_ALLOWED_ORIGINS` (CORS, separado por vírgula), `OPENAI_MODEL` (padrão `gpt-4o-mini`) e `CRM_BASE_URL`
+(URL base do CRM com as rotas de agenda, ex.: `https://sistema-advocacia-fernanda.vercel.app`; veja
+"Agendamento pela IA").
 O recomendado é o CRM chamar a API **pelo backend**, para que a API key nunca chegue ao navegador.
 
 ### 3. Cron
@@ -199,6 +201,7 @@ a resposta e a classificação:
 | --- | --- |
 | `continuar` | Envia a resposta (1 a 3 frases) e segue a conversa |
 | `opt_out` | Grava na blacklist (`agente_ia`), encerra a cadência e envia uma despedida curta |
+| `reuniao_agendada` | Só vale se `agendar_reuniao_advogado` marcou a reunião no turno: confirma dia, horário de Cuiabá e advogado, **pausa a IA** (`reuniao_agendada`) e manda histórico + resumo ao CRM |
 | `encaminhar_crm` | Envia a resposta, manda histórico completo + `resumo_qualificacao` ao CRM e **pausa a IA** no lead para o advogado assumir |
 
 - Opt-out por palavra-chave ou botão não chama a OpenAI: grava o opt-out e envia uma despedida fixa.
@@ -208,6 +211,27 @@ a resposta e a classificação:
 - Texto enviado por um humano via `POST /responder { acao: "mensagem" }` também pausa a IA no lead.
 - O prompt proíbe parecer jurídico, estimativas e pedido de dados sensíveis. O agente não se apresenta
   como robô, mas se perguntarem diretamente ele não nega: diz que é o atendimento digital do escritório.
+
+### Agendamento pela IA (agenda do CRM)
+Com a agenda do CRM resolvida, a Cláudia também recebe as ferramentas `consultar_horarios_disponiveis` e
+`agendar_reuniao_advogado` (até 5 chamadas à OpenAI por turno). Quando o lead confirma ser o responsável
+ou demonstra interesse, ela consulta horários livres reais e oferece 2 a 3 opções no fuso de Cuiabá; se o
+lead pedir outro dia/turno, consulta de novo (`a_partir_de`, `turno`); quando o lead escolhe, marca a
+reunião e só então confirma. Se a agenda falhar ou não houver horário, volta ao `encaminhar_crm`.
+
+```http
+GET  <base>/api/outbound/horarios-disponiveis?area_caso=<dados_extras.tipo_caso>&telefone=<e164>&dias=5&por_dia=4
+POST <base>/api/outbound/agendar-reuniao
+x-outbound-webhook-token: <crm_webhook_token>
+
+{ "lead_id": "...", "telefone": "...", "nome": "...", "empresa": "...", "data_hora_inicio": "2026-12-14T08:00:00-04:00",
+  "resumo_conversa": "...", "dados_extras": { ...todos os dados_extras do lead... }, "area_caso": "...", "advogado_id": "..." }
+```
+
+`<base>` = origem de `crm_webhook_url` quando ele é servido pelo próprio CRM; se o webhook está numa Edge
+Function do Supabase (`*.supabase.co`), usa `CRM_BASE_URL`. Sem `crm_webhook_token` ou sem base, a agenda
+fica desligada e vale o fluxo de encaminhamento. `CRM_BASE_URL` é global: todas as organizações cujo
+webhook está no Supabase usam essa base (com o próprio token).
 
 ### Handoff para o CRM
 O POST para `crm_webhook_url` (o endpoint `receber-lead-outbound` do CRM) acontece **uma única vez por lead**:

@@ -24,6 +24,7 @@ Deno.serve(async (req) => {
       appSecret: Deno.env.get("META_APP_SECRET"),
       openaiApiKey: Deno.env.get("OPENAI_API_KEY"),
       openaiModelo: Deno.env.get("OPENAI_MODEL") ?? MODELO_AGENTE_PADRAO,
+      crmBaseUrl: Deno.env.get("CRM_BASE_URL"),
       graphVersion: Deno.env.get("META_GRAPH_VERSION") ?? GRAPH_VERSION_PADRAO,
       emSegundoPlano: edgeRuntime ? (tarefa) => edgeRuntime.waitUntil(tarefa) : undefined,
       log,
