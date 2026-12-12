@@ -1,8 +1,9 @@
 -- =============================================================================
 -- 003 — Janela de disparo padrão: 07:00–22:00, segunda a domingo
 --
--- A janela é avaliada no fuso America/Cuiaba por claim_lote_disparo e
--- claim_followups_cadencia (horario_fim é exclusivo: último envio às 21:59).
+-- A janela é avaliada por claim_lote_disparo e claim_followups_cadencia
+-- (horario_fim é exclusivo: último envio às 21:59) no horário de Brasília
+-- desde a 004 (antes, America/Cuiaba).
 -- dias_semana segue a convenção ISO (extract(isodow)): 1 = segunda … 7 = domingo.
 --
 -- Só altera os DEFAULTs: campanhas já existentes mantêm a configuração atual.

@@ -10,6 +10,7 @@ const lerMigracao = (arquivo: string) =>
 const MIGRACAO = lerMigracao("001_motor_outbound_multitenant.sql");
 const MIGRACAO_002 = lerMigracao("002_catalogo_cadencia_agente_ia.sql");
 const MIGRACAO_003 = lerMigracao("003_janela_disparo_padrao.sql");
+const MIGRACAO_004 = lerMigracao("004_fuso_brasilia_janela_disparo.sql");
 const HASH = "a".repeat(64);
 
 let db: PGlite;
@@ -66,7 +67,7 @@ async function criarLeads(orgId: string, campanhaId: string, n: number, inicio =
 }
 
 const claim = (limite: number) =>
-  todos<{ lead_id: string; telefone_e164: string; whatsapp_access_token: string; tentativas: number }>(
+  todos<{ lead_id: string; campanha_id: string; telefone_e164: string; whatsapp_access_token: string; tentativas: number }>(
     "select * from public.claim_lote_disparo($1)",
     [limite],
   );
@@ -97,6 +98,8 @@ beforeAll(async () => {
   await db.exec(MIGRACAO_002); // idempotente
   await db.exec(MIGRACAO_003);
   await db.exec(MIGRACAO_003); // idempotente
+  await db.exec(MIGRACAO_004);
+  await db.exec(MIGRACAO_004); // idempotente
 }, 60_000);
 
 beforeEach(async () => {
@@ -204,7 +207,7 @@ describe("claim_lote_disparo", () => {
     const semNumero = await criarOrg("semnumero", null);
     await criarLeads(semNumero, await criarCampanha(semNumero), 2, 20);
 
-    const hoje = (await um<{ d: number }>(`select extract(isodow from now() at time zone 'America/Cuiaba')::int as d`)).d;
+    const hoje = (await um<{ d: number }>(`select extract(isodow from now() at time zone 'America/Sao_Paulo')::int as d`)).d;
     const outrosDias = [1, 2, 3, 4, 5, 6, 7].filter((d) => d !== hoje);
     await criarLeads(orgAtiva, await criarCampanha(orgAtiva, { dias_semana: outrosDias }), 2, 30);
 
@@ -493,6 +496,54 @@ describe("cadência de follow-up e agente de IA (migração 002)", () => {
     // O status do primeiro contato não é alterado por falha do follow-up.
     const l = await um<{ status: string }>("select status from public.leads_outbound where id = $1", [lead]);
     expect(l.status).toBe("entregue");
+  });
+});
+
+describe("janela de disparo no horário de Brasília (migração 004)", () => {
+  it("as duas funções da fila avaliam a janela em America/Sao_Paulo, com término exclusivo", async () => {
+    for (const fn of ["claim_lote_disparo", "claim_followups_cadencia"]) {
+      const def = (await um<{ d: string }>(`select pg_get_functiondef('public.${fn}(int)'::regprocedure) as d`)).d;
+      expect(def).toContain("now() at time zone 'America/Sao_Paulo'");
+      expect(def).not.toMatch(/cuiaba/i);
+      expect(def).toMatch(/v_hora >= c\.horario_inicio/);
+      expect(def).toMatch(/v_hora <\s+c\.horario_fim/); // 22:00 não entra
+      expect(def).toMatch(/v_dia = any \(c\.dias_semana\)/);
+    }
+  });
+
+  it("janela que cobre o horário de Brasília dispara; a que só cobre o de Cuiabá (1 h atrás) não", async () => {
+    const r = await um<{ sp: string; cb: string; vira: boolean }>(
+      `select to_char(now() at time zone 'America/Sao_Paulo', 'HH24:MI:SS') as sp,
+              to_char(now() at time zone 'America/Cuiaba', 'HH24:MI:SS') as cb,
+              (now() at time zone 'America/Sao_Paulo')::time not between '00:25' and '23:35'
+                or (now() at time zone 'America/Cuiaba')::time not between '00:25' and '23:35' as vira`,
+    );
+    if (r.vira) return; // perto da meia-noite a janela de ±20 min daria a volta no relógio
+    const mais = async (base: string, min: number) =>
+      (await um<{ t: string }>(`select ($1::time + make_interval(mins => $2))::text as t`, [base, min])).t;
+    const org = await criarOrg("fuso");
+    const brasilia = await criarCampanha(org, { horario_inicio: await mais(r.sp, -20), horario_fim: await mais(r.sp, 20) });
+    const cuiaba = await criarCampanha(org, { horario_inicio: await mais(r.cb, -20), horario_fim: await mais(r.cb, 20) });
+    await criarLeads(org, brasilia, 2, 0);
+    await criarLeads(org, cuiaba, 2, 10);
+    const lote = await claim(100);
+    expect(lote.map((l) => l.campanha_id)).toEqual([brasilia, brasilia]);
+  });
+
+  it("reaplicar a 004 não altera janela, status, limites nem leads das campanhas existentes", async () => {
+    const org = await criarOrg("preserva");
+    const camp = await criarCampanha(org, {
+      status: "pausada", limite_diario: 123, lote_por_minuto: 7,
+      horario_inicio: "07:00", horario_fim: "22:00", dias_semana: [1, 2, 3, 4, 5, 6, 7],
+    });
+    await criarLeads(org, camp, 3);
+    const antes = await um(`select status, limite_diario, lote_por_minuto, horario_inicio::text, horario_fim::text, dias_semana, total_leads
+                              from public.campanhas where id = $1`, [camp]);
+    await db.exec(MIGRACAO_004);
+    const depois = await um(`select status, limite_diario, lote_por_minuto, horario_inicio::text, horario_fim::text, dias_semana, total_leads
+                               from public.campanhas where id = $1`, [camp]);
+    expect(depois).toEqual(antes);
+    expect(antes).toMatchObject({ status: "pausada", limite_diario: 123, lote_por_minuto: 7, horario_inicio: "07:00:00", horario_fim: "22:00:00", total_leads: 3 });
   });
 });
 

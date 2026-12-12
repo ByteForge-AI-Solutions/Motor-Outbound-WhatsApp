@@ -25,7 +25,7 @@ export const novaCampanhaSchema = z
     variaveis_mapeamento: z.array(itemMapeamentoSchema).max(20).default([]),
     limite_diario: z.number().int().min(1).max(100000).default(250),
     lote_por_minuto: z.number().int().min(1).max(120).default(15),
-    // Janela no fuso America/Cuiaba (aplicada em claim_lote_disparo / claim_followups_cadencia).
+    // Janela no horário de Brasília, America/Sao_Paulo (migração 004: claim_lote_disparo / claim_followups_cadencia).
     // horario_fim é exclusivo: com 22:00 o último envio ocorre às 21:59.
     // Ausente ou null => padrão 07:00–22:00, segunda a domingo (ISO: 1=seg … 7=dom).
     horario_inicio: z.string().regex(HORA).nullish().transform((v) => v ?? HORARIO_INICIO_PADRAO),

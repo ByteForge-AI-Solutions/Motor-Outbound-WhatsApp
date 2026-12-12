@@ -94,7 +94,11 @@ webhook do CRM). A **OUTBOUND_API_KEY** aparece uma única vez. No banco fica s�
 pegam o mesmo lead) e só considera:
 - organização `ativo = true` e com Phone Number ID e token configurados;
 - campanha `status = 'ativa'`;
-- janela comercial da campanha no fuso **America/Cuiaba** (padrão: segunda a sexta, 08:30–18:00);
+- janela comercial da campanha no **horário de Brasília (America/Sao_Paulo)**, o fuso oficial do escritório
+  (migração 004): dia por `extract(isodow)` (1 = segunda … 7 = domingo) e hora em `[horario_inicio, horario_fim)`,
+  com término exclusivo. Padrão (003 e API): **todos os dias, 07:00–22:00** (último lote até 21:59). Campanhas
+  antigas mantêm os horários configurados, agora lidos em Brasília. Se a 001 ou a 002 forem reaplicadas,
+  reaplique a 004 depois (elas trazem a versão antiga, em Cuiabá);
 - `limite_diario` contando envios das últimas 24h mais as reservas em andamento;
 - `lote_por_minuto` por campanha, com o cron rodando a cada minuto.
 
@@ -228,7 +232,8 @@ reunião e só então confirma. Se a agenda falhar ou não houver horário, volt
 - Reuniões confirmadas antes da padronização (texto sem "horário de Brasília", em UTC-4) continuam no
   mesmo instante no CRM; se o lead perguntar como será o atendimento, o horário citado é convertido para
   Brasília (+1 h, com a data ajustada se virar o dia).
-- A janela de disparo das campanhas (acima, `America/Cuiaba`) é uma configuração independente e não mudou.
+- A janela de disparo das campanhas (acima) é uma configuração independente do agendamento; as duas usam
+  o horário de Brasília.
 
 - Toda confirmação termina com um aviso fixo: no horário agendado o próprio advogado entra em contato
   pelo WhatsApp, possivelmente de outro número, e não é preciso acessar nenhum link. Se o texto do modelo
