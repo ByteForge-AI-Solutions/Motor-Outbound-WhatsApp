@@ -201,7 +201,7 @@ a resposta e a classificação:
 | --- | --- |
 | `continuar` | Envia a resposta (1 a 3 frases) e segue a conversa |
 | `opt_out` | Grava na blacklist (`agente_ia`), encerra a cadência e envia uma despedida curta |
-| `reuniao_agendada` | Só vale se `agendar_reuniao_advogado` marcou a reunião no turno: confirma dia, horário de Cuiabá e advogado, **pausa a IA** (`reuniao_agendada`) e manda histórico + resumo ao CRM |
+| `reuniao_agendada` | Só vale se `agendar_reuniao_advogado` marcou a reunião no turno: confirma dia, horário de Brasília e advogado, **pausa a IA** (`reuniao_agendada`) e manda histórico + resumo ao CRM |
 | `encaminhar_crm` | Envia a resposta, manda histórico completo + `resumo_qualificacao` ao CRM e **pausa a IA** no lead para o advogado assumir |
 
 - Opt-out por palavra-chave ou botão não chama a OpenAI: grava o opt-out e envia uma despedida fixa.
@@ -215,9 +215,20 @@ a resposta e a classificação:
 ### Agendamento pela IA (agenda do CRM)
 Com a agenda do CRM resolvida, a Cláudia também recebe as ferramentas `consultar_horarios_disponiveis` e
 `agendar_reuniao_advogado` (até 5 chamadas à OpenAI por turno). Quando o lead confirma ser o responsável
-ou demonstra interesse, ela consulta horários livres reais e oferece 2 a 3 opções no fuso de Cuiabá; se o
+ou demonstra interesse, ela consulta horários livres reais e oferece 2 a 3 opções; se o
 lead pedir outro dia/turno, consulta de novo (`a_partir_de`, `turno`); quando o lead escolhe, marca a
 reunião e só então confirma. Se a agenda falhar ou não houver horário, volta ao `encaminhar_crm`.
+
+- **Fuso: todo o agendamento usa só o horário de Brasília (`America/Sao_Paulo`)**: oferta (`exibicao`
+  "… (horário de Brasília)", `inicio` com `-03:00`), interpretação das respostas ("amanhã", "às 10h",
+  turno), confirmação e resposta pós-agendamento. A confirmação do modelo só é usada se trouxer o rótulo
+  "horário de Brasília" e nenhum outro fuso; senão vai a confirmação padrão com o `exibicao` do CRM.
+  O `data_hora_inicio` enviado ao CRM é o `inicio` devolvido por ele, com fuso explícito: o instante
+  gravado é sempre o real, sem conversão dupla.
+- Reuniões confirmadas antes da padronização (texto sem "horário de Brasília", em UTC-4) continuam no
+  mesmo instante no CRM; se o lead perguntar como será o atendimento, o horário citado é convertido para
+  Brasília (+1 h, com a data ajustada se virar o dia).
+- A janela de disparo das campanhas (acima, `America/Cuiaba`) é uma configuração independente e não mudou.
 
 - Toda confirmação termina com um aviso fixo: no horário agendado o próprio advogado entra em contato
   pelo WhatsApp, possivelmente de outro número, e não é preciso acessar nenhum link. Se o texto do modelo
@@ -233,7 +244,7 @@ GET  <base>/api/outbound/horarios-disponiveis?area_caso=<dados_extras.tipo_caso>
 POST <base>/api/outbound/agendar-reuniao
 x-outbound-webhook-token: <crm_webhook_token>
 
-{ "lead_id": "...", "telefone": "...", "nome": "...", "empresa": "...", "data_hora_inicio": "2026-12-14T08:00:00-04:00",
+{ "lead_id": "...", "telefone": "...", "nome": "...", "empresa": "...", "data_hora_inicio": "2026-12-14T09:00:00-03:00",
   "resumo_conversa": "...", "dados_extras": { ...todos os dados_extras do lead... }, "area_caso": "...", "advogado_id": "..." }
 ```
 

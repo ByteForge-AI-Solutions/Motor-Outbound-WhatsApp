@@ -5,9 +5,9 @@
 //   POST {base}/api/outbound/agendar-reuniao
 //
 // Autenticação: cabeçalho x-outbound-webhook-token = organizacoes.crm_webhook_token
-// (o mesmo do webhook receber-lead-outbound). Todos os horários vêm no fuso de Cuiabá.
+// (o mesmo do webhook receber-lead-outbound). Todos os horários vêm no horário de Brasília (America/Sao_Paulo).
 
-import type { ArgsAgendamento, ArgsConsultaHorarios, FerramentasAgenda, TurnoDoDia } from "./agente-ia.ts";
+import { FUSO_AGENTE, type ArgsAgendamento, type ArgsConsultaHorarios, type FerramentasAgenda, type TurnoDoDia } from "./agente-ia.ts";
 import { dadosExtrasDoLead } from "./crm.ts";
 import type { LeadComCampanha, Organizacao } from "./tipos.ts";
 
@@ -59,15 +59,15 @@ export function resolverDestinoAgenda(
 // ----------------------------------------------------------------------------
 
 export interface HorarioCrm {
-  /** ISO com o fuso de Cuiabá, ex.: 2026-12-14T08:00:00-04:00 (valor a enviar em data_hora_inicio). */
+  /** ISO com o fuso de Brasília, ex.: 2026-12-14T09:00:00-03:00 (valor a enviar em data_hora_inicio). */
   inicio: string;
   fim: string;
-  /** AAAA-MM-DD em Cuiabá. */
+  /** AAAA-MM-DD no horário de Brasília. */
   data: string;
   dia_semana: string;
-  /** HH:MM em Cuiabá. */
+  /** HH:MM no horário de Brasília. */
   hora: string;
-  /** Ex.: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)". */
+  /** Ex.: "segunda-feira, 14/12 às 09:00 (horário de Brasília)". */
   exibicao: string;
 }
 
@@ -228,7 +228,7 @@ export interface PayloadAgendamentoCrm {
   telefone: string;
   nome: string;
   empresa: string | null;
-  /** ISO 8601; sem fuso, o CRM lê como horário de Cuiabá. */
+  /** ISO 8601 com fuso (o inicio devolvido pelo CRM); sem fuso, o CRM lê como horário de Brasília. */
   data_hora_inicio: string;
   resumo_conversa: string | null;
   /** dados_extras do lead, repassados integralmente (área e tipo de caso incluídos). */
@@ -360,7 +360,7 @@ export function criarFerramentasAgenda(params: {
     const encontrou = filtrados.length > 0;
     return {
       ok: true,
-      fuso: "America/Cuiaba",
+      fuso: FUSO_AGENTE,
       advogado_nome: r.dados.advogado_nome,
       encontrou_no_periodo_pedido: encontrou,
       horarios: (encontrou ? filtrados : todos)

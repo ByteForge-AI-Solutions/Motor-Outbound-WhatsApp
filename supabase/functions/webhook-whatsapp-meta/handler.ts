@@ -308,7 +308,7 @@ async function atenderComIa(ctx: ContextoAtendimento, deps: DependenciasWebhook)
 }
 
 /**
- * Reunião marcada no CRM: confirma ao contato com dia, horário de Cuiabá e advogado retornados pela
+ * Reunião marcada no CRM: confirma ao contato com dia, horário de Brasília e advogado retornados pela
  * API, pausa a IA (motivo reuniao_agendada) e envia histórico + resumo ao CRM.
  */
 async function confirmarReuniao(
@@ -355,7 +355,8 @@ async function responderDuvidaPosAgendamento(ctx: ContextoAtendimento, deps: Dep
   if (!atual || atual.status === "bloqueado_optout" || !atual.ia_pausada || atual.ia_pausada_motivo !== MOTIVO_PAUSA_REUNIAO) return;
 
   const confirmacao = [...historico].reverse().find((m) => m.direcao === "saida" && m.autor === "ia" && quandoDaReuniaoConfirmada(m.conteudo));
-  const texto = respostaFormatoAtendimento(lead.nome, quandoDaReuniaoConfirmada(confirmacao?.conteudo));
+  // Horário de Brasília; confirmação antiga (de antes da padronização) é convertida, sem mudar o instante.
+  const texto = respostaFormatoAtendimento(lead.nome, quandoDaReuniaoConfirmada(confirmacao?.conteudo, confirmacao?.created_at));
   if (await enviarTextoIa(ctx, deps, texto)) {
     deps.log?.("dúvida pós-agendamento respondida", { organizacao_id: org.id, lead_id: lead.id });
   }

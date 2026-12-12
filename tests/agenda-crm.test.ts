@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import { processarWebhook } from "../supabase/functions/webhook-whatsapp-meta/handler.ts";
 import {
   AVISO_ATENDIMENTO_WHATSAPP,
+  FUSO_AGENTE,
   montarPromptSistema,
   perguntaSobreFormatoAtendimento,
   quandoDaReuniaoConfirmada,
+  respostaFormatoAtendimento,
   respostaConfirmaReuniao,
   textoConfirmacaoReuniao,
 } from "@shared/agente-ia.ts";
@@ -22,21 +24,21 @@ const SECRET = "segredo-app-meta-teste-abcdef123456";
 const PNID = "2222222222";
 const TOKEN_CRM = "crm-token-0123456789abcdef0123456789abcdef";
 const BASE_CRM = "https://sistema-advocacia-fernanda.vercel.app";
-const AGORA = new Date("2026-12-10T15:00:00Z"); // quinta-feira, 11:00 em Cuiabá
+const AGORA = new Date("2026-12-10T15:00:00Z"); // quinta-feira, 12:00 no horário de Brasília
 const TS = Math.floor(AGORA.getTime() / 1000) - 60;
 const ADVOGADO_ID = "8f0e0a4c-1b7d-4c1e-9a77-0d5f2c1e9b10";
 const EXTRAS = { tipo_caso: "tributario_execucao_fiscal", area_juridica: "tributario", campanha_nome: "Execução fiscal", origem_lista: "dez" };
 
 const HORARIOS = [
-  { inicio: "2026-12-11T09:00:00-04:00", data: "2026-12-11", hora: "09:00", exibicao: "sexta-feira, 11/12 às 09:00 (horário de Cuiabá)" },
-  { inicio: "2026-12-11T14:00:00-04:00", data: "2026-12-11", hora: "14:00", exibicao: "sexta-feira, 11/12 às 14:00 (horário de Cuiabá)" },
-  { inicio: "2026-12-14T08:00:00-04:00", data: "2026-12-14", hora: "08:00", exibicao: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)" },
-  { inicio: "2026-12-14T15:00:00-04:00", data: "2026-12-14", hora: "15:00", exibicao: "segunda-feira, 14/12 às 15:00 (horário de Cuiabá)" },
+  { inicio: "2026-12-11T09:00:00-03:00", data: "2026-12-11", hora: "09:00", exibicao: "sexta-feira, 11/12 às 09:00 (horário de Brasília)" },
+  { inicio: "2026-12-11T14:00:00-03:00", data: "2026-12-11", hora: "14:00", exibicao: "sexta-feira, 11/12 às 14:00 (horário de Brasília)" },
+  { inicio: "2026-12-14T08:00:00-03:00", data: "2026-12-14", hora: "08:00", exibicao: "segunda-feira, 14/12 às 08:00 (horário de Brasília)" },
+  { inicio: "2026-12-14T15:00:00-03:00", data: "2026-12-14", hora: "15:00", exibicao: "segunda-feira, 14/12 às 15:00 (horário de Brasília)" },
 ].map((h) => ({ ...h, fim: h.inicio.replace(/T(\d{2})/, (_, x) => `T${String(Number(x) + 1).padStart(2, "0")}`), dia_semana: h.exibicao.split(",")[0] }));
 
 const RESPOSTA_HORARIOS = {
   ok: true,
-  fuso: "America/Cuiaba",
+  fuso: "America/Sao_Paulo",
   advogado_id: ADVOGADO_ID,
   advogado_nome: "Dra. Fernanda Dias",
   area: "tributario",
@@ -52,9 +54,9 @@ const RESPOSTA_AGENDAMENTO = {
   agenda_id: "a1",
   advogado_id: ADVOGADO_ID,
   advogado_nome: "Dra. Fernanda Dias",
-  inicio: "2026-12-14T08:00:00-04:00",
-  fim: "2026-12-14T09:00:00-04:00",
-  exibicao: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)",
+  inicio: "2026-12-14T08:00:00-03:00",
+  fim: "2026-12-14T09:00:00-03:00",
+  exibicao: "segunda-feira, 14/12 às 08:00 (horário de Brasília)",
   link_reuniao: null,
 };
 
@@ -208,7 +210,7 @@ describe("helper das rotas de agenda do CRM", () => {
     expect(url).toBe(`${BASE_CRM}/api/outbound/horarios-disponiveis?area_caso=tributario_execucao_fiscal&telefone=5565999991234`);
     expect(init.method).toBe("GET");
     expect(init.headers).toEqual({ "x-outbound-webhook-token": TOKEN_CRM });
-    expect(r.ok && r.dados.horarios[0].exibicao).toBe("sexta-feira, 11/12 às 09:00 (horário de Cuiabá)");
+    expect(r.ok && r.dados.horarios[0].exibicao).toBe("sexta-feira, 11/12 às 09:00 (horário de Brasília)");
     expect(r.ok && r.dados.advogado_nome).toBe("Dra. Fernanda Dias");
   });
 
@@ -216,13 +218,13 @@ describe("helper das rotas de agenda do CRM", () => {
     const lead = {
       id: "lead-1", nome: "Maria", telefone_e164: "5565999991234", empresa: "ACME", dados_extras: EXTRAS,
     } as unknown as LeadComCampanha;
-    const payload = montarPayloadAgendamento({ lead, dataHoraInicio: "2026-12-14T08:00:00-04:00", resumoConversa: "Resumo" });
+    const payload = montarPayloadAgendamento({ lead, dataHoraInicio: "2026-12-14T08:00:00-03:00", resumoConversa: "Resumo" });
     expect(payload).toEqual({
       lead_id: "lead-1",
       telefone: "5565999991234",
       nome: "Maria",
       empresa: "ACME",
-      data_hora_inicio: "2026-12-14T08:00:00-04:00",
+      data_hora_inicio: "2026-12-14T08:00:00-03:00",
       resumo_conversa: "Resumo",
       dados_extras: EXTRAS,
       link_reuniao: "",
@@ -241,7 +243,7 @@ describe("helper das rotas de agenda do CRM", () => {
 
 describe("Cláudia agenda a reunião com o advogado", () => {
   it("lead confirma que é o responsável: consulta horários reais e oferece opções, sem encerrar", async () => {
-    const oferta = "Ótimo, Maria! Tenho sexta-feira, 11/12 às 09:00 ou às 14:00, ou segunda-feira, 14/12 às 08:00 (horário de Cuiabá). Qual fica melhor?";
+    const oferta = "Ótimo, Maria! Tenho sexta-feira, 11/12 às 09:00 ou às 14:00, ou segunda-feira, 14/12 às 08:00 (horário de Brasília). Qual fica melhor?";
     const { enviar, chamadas, lead } = await cenario({
       roteiro: [
         { nome: "consultar_horarios_disponiveis", args: { a_partir_de: null, turno: null } },
@@ -257,7 +259,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
       "consultar_horarios_disponiveis",
       "agendar_reuniao_advogado",
     ]);
-    expect(String(primeira.messages[0].content)).toContain("Agora: quinta-feira, 10/12/2026, 11:00 (horário de Cuiabá)");
+    expect(String(primeira.messages[0].content)).toContain("Agora: quinta-feira, 10/12/2026, 12:00 (horário de Brasília)");
 
     expect(chamadas.horarios).toHaveLength(1);
     expect(chamadas.horarios[0].url).toBe(
@@ -270,8 +272,8 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     const resultado = segunda.at(-1)!;
     expect(resultado).toMatchObject({ role: "tool", tool_call_id: "call_1" });
     expect(JSON.parse(String(resultado.content)).horarios[0]).toEqual({
-      inicio: "2026-12-11T09:00:00-04:00",
-      exibicao: "sexta-feira, 11/12 às 09:00 (horário de Cuiabá)",
+      inicio: "2026-12-11T09:00:00-03:00",
+      exibicao: "sexta-feira, 11/12 às 09:00 (horário de Brasília)",
     });
 
     expect(chamadas.meta.map((m) => m.text.body)).toEqual([oferta]);
@@ -291,18 +293,18 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     const resultado = JSON.parse(String(chamadas.openai[1].messages.at(-1)!.content));
     expect(resultado.encontrou_no_periodo_pedido).toBe(true);
     expect(resultado.horarios).toEqual([
-      { inicio: "2026-12-14T15:00:00-04:00", exibicao: "segunda-feira, 14/12 às 15:00 (horário de Cuiabá)" },
+      { inicio: "2026-12-14T15:00:00-03:00", exibicao: "segunda-feira, 14/12 às 15:00 (horário de Brasília)" },
     ]);
   });
 
   it("lead escolhe o horário: agenda no CRM, confirma com dia, hora e advogado e pausa a IA", async () => {
-    const confirmacao = "Prontinho, Maria! Sua reunião com a Dra. Fernanda Dias ficou para segunda-feira, 14/12 às 08:00 (horário de Cuiabá).";
+    const confirmacao = "Prontinho, Maria! Sua reunião com a Dra. Fernanda Dias ficou para segunda-feira, 14/12 às 08:00 (horário de Brasília).";
     const { enviar, chamadas, lead } = await cenario({
       roteiro: [
         { nome: "consultar_horarios_disponiveis", args: { a_partir_de: "2026-12-14", turno: null } },
         {
           nome: "agendar_reuniao_advogado",
-          args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "Maria cuida do fiscal da ACME." },
+          args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "Maria cuida do fiscal da ACME." },
         },
         {
           nome: "registrar_turno",
@@ -319,7 +321,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
       telefone: "5565999991234",
       nome: "Maria Souza",
       empresa: "ACME Ltda",
-      data_hora_inicio: "2026-12-14T08:00:00-04:00",
+      data_hora_inicio: "2026-12-14T08:00:00-03:00",
       resumo_conversa: "Maria cuida do fiscal da ACME.",
       dados_extras: EXTRAS,
       link_reuniao: "",
@@ -343,25 +345,25 @@ describe("Cláudia agenda a reunião com o advogado", () => {
   it("resposta do modelo sem os dados do CRM é trocada pela confirmação padrão", async () => {
     const { enviar, chamadas } = await cenario({
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "" } },
         { nome: "registrar_turno", args: { resposta: "Agendado, até lá!", classificacao: "reuniao_agendada" } },
       ],
     });
     await enviar("Pode marcar segunda 8h", "wamid.in.1");
     expect(chamadas.agendar[0].body).not.toHaveProperty("advogado_id");
     expect(chamadas.meta.map((m) => m.text.body)).toEqual([
-      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). " +
+      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Brasília). " +
       "No horário agendado, o próprio advogado vai entrar em contato com você pelo WhatsApp, possivelmente de outro número. " +
       "Não é preciso acessar nenhum link. Até lá!",
     ]);
   });
 
   it("confirmação do modelo que pressupõe o número da Cláudia é trocada pela padrão", async () => {
-    const confirmacao = "Agendado, Maria! Segunda-feira, 14/12 às 08:00 (horário de Cuiabá) com a Dra. Fernanda Dias. " +
+    const confirmacao = "Agendado, Maria! Segunda-feira, 14/12 às 08:00 (horário de Brasília) com a Dra. Fernanda Dias. " +
       "Ela mesma vai te chamar aqui pelo WhatsApp nesse horário, sem precisar de nenhum link.";
     const { enviar, chamadas } = await cenario({
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "" } },
         { nome: "registrar_turno", args: { resposta: confirmacao, classificacao: "reuniao_agendada" } },
       ],
     });
@@ -369,7 +371,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     const enviado = chamadas.meta[0].text.body;
     expect(enviado).not.toContain("aqui");
     expect(enviado).toBe(
-      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). " +
+      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Brasília). " +
         `${AVISO_ATENDIMENTO_WHATSAPP} Até lá!`,
     );
   });
@@ -377,7 +379,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
   it("link de videoconferência em dados_extras não chega à reunião (link_reuniao vazio no topo)", async () => {
     const { enviar, chamadas, repo, lead } = await cenario({
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "" } },
         { nome: "registrar_turno", args: { resposta: "ok", classificacao: "reuniao_agendada" } },
       ],
     });
@@ -392,7 +394,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     const { enviar, chamadas } = await cenario({
       agendamento: { status: 201, corpo: { ...RESPOSTA_AGENDAMENTO, link_reuniao: "https://meet.exemplo.com/abc" } },
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "" } },
         {
           nome: "registrar_turno",
           args: {
@@ -414,7 +416,7 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     const { enviar, chamadas, lead } = await cenario({
       agendamento: { status: 409, corpo: { ok: false, motivo: "ocupado", mensagem: "O horário acabou de ser ocupado." } },
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "x" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "x" } },
         { nome: "registrar_turno", args: { resposta: "Esse horário acabou de ser preenchido. Pode ser às 15:00?", classificacao: "continuar" } },
       ],
     });
@@ -469,7 +471,7 @@ describe("dúvida sobre o atendimento depois da reunião agendada", () => {
   async function agendado() {
     const c = await cenario({
       roteiro: [
-        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "r" } },
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-03:00", resumo_conversa: "r" } },
         { nome: "registrar_turno", args: { resposta: "ok", classificacao: "reuniao_agendada", resumo_qualificacao: "r" } },
       ],
     });
@@ -478,7 +480,7 @@ describe("dúvida sobre o atendimento depois da reunião agendada", () => {
     return c;
   }
   const RESPOSTA_ESPERADA = "Oi, Maria! O atendimento vai ser pelo WhatsApp: no horário agendado (segunda-feira, 14/12 às 08:00, " +
-    "horário de Cuiabá), o próprio advogado vai entrar em contato com você, possivelmente de outro número. " +
+    "horário de Brasília), o próprio advogado vai entrar em contato com você, possivelmente de outro número. " +
     "Não é preciso acessar nenhum link, é só ficar atento às mensagens.";
 
   it("responde com a IA pausada, sem OpenAI, sem nova consulta/agendamento e sem novo handoff", async () => {
@@ -501,6 +503,23 @@ describe("dúvida sobre o atendimento depois da reunião agendada", () => {
     expect(chamadas.meta).toHaveLength(2);
     expect(chamadas.agendar).toHaveLength(antes.agendar);
     expect(chamadas.openai).toHaveLength(antes.openai);
+  });
+
+  it("reunião confirmada antes da padronização (horário de Cuiabá): responde no horário de Brasília, sem deslocar", async () => {
+    const { enviar, chamadas, repo, lead } = await agendado();
+    // Confirmação antiga, já gravada: 08:00 em UTC-4 = 09:00 de Brasília (mesmo instante na agenda do CRM).
+    await repo.registrarSaida({
+      organizacaoId: lead.organizacao_id,
+      leadId: lead.id,
+      campanhaId: lead.campanha_id,
+      conteudo: `Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). ${AVISO_ATENDIMENTO_WHATSAPP} Até lá!`,
+      wamid: "wamid.ia.antiga",
+      autor: "ia",
+    });
+    await enviar("Como vai ser a reunião?", "wamid.in.2", TS + 5);
+    const resposta = chamadas.meta.at(-1)!.text.body;
+    expect(resposta).toContain("(segunda-feira, 14/12 às 09:00, horário de Brasília)");
+    expect(resposta).not.toMatch(/cuiab/i);
   });
 
   it("reentrega da mesma mensagem pela Meta não gera segunda resposta", async () => {
@@ -550,7 +569,7 @@ describe("dúvida sobre o atendimento depois da reunião agendada", () => {
 });
 
 describe("regras da confirmação e da dúvida pós-agendamento", () => {
-  const r = { exibicao: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)", advogado_nome: "Dra. Fernanda Dias" };
+  const r = { exibicao: "segunda-feira, 14/12 às 08:00 (horário de Brasília)", advogado_nome: "Dra. Fernanda Dias" };
 
   it.each([
     "Como vai ser a reunião?",
@@ -574,10 +593,28 @@ describe("regras da confirmação e da dúvida pós-agendamento", () => {
     "Pode ser às 9 em vez de 8?",
   ])("ignora o que não é sobre o formato: %s", (t) => expect(perguntaSobreFormatoAtendimento(t)).toBe(false));
 
-  it("extrai dia e hora da confirmação enviada", () => {
+  it("extrai dia e hora da confirmação enviada, no horário de Brasília", () => {
     expect(quandoDaReuniaoConfirmada(`Perfeito! Agendada para ${r.exibicao}.`)).toBe("segunda-feira, 14/12 às 08:00");
-    expect(quandoDaReuniaoConfirmada("Agendado para 14/12 às 8h com a Dra. Fernanda")).toBe("14/12 às 8h");
+    expect(quandoDaReuniaoConfirmada("Agendado para 14/12 às 8h (horário de Brasília) com a Dra. Fernanda")).toBe("14/12 às 08:00");
+    expect(quandoDaReuniaoConfirmada("Agendado para 14/12 às 8h30, horário de Brasilia")).toBe("14/12 às 08:30");
     expect(quandoDaReuniaoConfirmada("Agendado, até lá!")).toBeNull();
+  });
+
+  it("confirmação antiga (UTC-4, antes da padronização) vira horário de Brasília sem deslocar o instante", () => {
+    const enviada = "2026-12-10T15:05:00Z";
+    // 08:00 em UTC-4 = 12:00 UTC = 09:00 de Brasília (mesmo instante gravado no CRM).
+    expect(quandoDaReuniaoConfirmada("Perfeito! Agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá).", enviada))
+      .toBe("segunda-feira, 14/12 às 09:00");
+    expect(quandoDaReuniaoConfirmada("Agendado para 14/12 às 8h com a Dra. Fernanda", enviada)).toBe("14/12 às 09:00");
+    // Virada do dia: 23:30 em UTC-4 já é 00:30 de terça em Brasília.
+    expect(quandoDaReuniaoConfirmada("Agendada para segunda-feira, 14/12 às 23:30 (horário de Cuiabá).", enviada))
+      .toBe("terça-feira, 15/12 às 00:30");
+    // Virada do ano: reunião de 31/12 às 23:00 marcada em dezembro; 04/01 marcada em dezembro é do ano seguinte.
+    expect(quandoDaReuniaoConfirmada("Quinta-feira, 31/12 às 23:00 (horário de Cuiabá)", enviada)).toBe("sexta-feira, 01/01 às 00:00");
+    expect(quandoDaReuniaoConfirmada("segunda-feira, 04/01 às 10:00 (horário de Cuiabá)", enviada)).toBe("segunda-feira, 04/01 às 11:00");
+    const resposta = respostaFormatoAtendimento("Maria", quandoDaReuniaoConfirmada("14/12 às 08:00 (horário de Cuiabá)", enviada));
+    expect(resposta).toContain("(14/12 às 09:00, horário de Brasília)");
+    expect(resposta).not.toMatch(/cuiab/i);
   });
 
   it("toda confirmação final traz o aviso fixo, sem link e sem pressupor o número da Cláudia", () => {
@@ -585,6 +622,8 @@ describe("regras da confirmação e da dúvida pós-agendamento", () => {
       null,
       "Agendado!",
       "Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.",
+      "Combinado! Segunda, 14/12 às 8h (horário de Brasília) com a Dra. Fernanda.",
+      "Combinado! Segunda, 14/12 às 8h (horário de Cuiabá) com a Dra. Fernanda.",
       "14/12 às 08:00 com Fernanda, link: https://x.y",
       "Combinado! 14/12 às 08:00 com a Dra. Fernanda, ela te chama por aqui.",
       "Combinado! 14/12 às 08:00 com a Dra. Fernanda, ela te liga neste número.",
@@ -594,10 +633,15 @@ describe("regras da confirmação e da dúvida pós-agendamento", () => {
       expect(t.split("WhatsApp")).toHaveLength(2); // o canal só aparece no aviso
       expect(t).not.toMatch(/https:\/\/|por aqui|neste número|aqui pelo/);
     }
-    // Resposta do modelo boa: mantida, com o aviso ao final.
-    expect(textoConfirmacaoReuniao("Maria", r, "Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.")).toBe(
-      `Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda. ${AVISO_ATENDIMENTO_WHATSAPP}`,
+    // Resposta do modelo boa (com o horário de Brasília): mantida, com o aviso ao final.
+    expect(textoConfirmacaoReuniao("Maria", r, "Combinado! Segunda, 14/12 às 8h (horário de Brasília) com a Dra. Fernanda.")).toBe(
+      `Combinado! Segunda, 14/12 às 8h (horário de Brasília) com a Dra. Fernanda. ${AVISO_ATENDIMENTO_WHATSAPP}`,
     );
+    // Sem o rótulo de Brasília ou com outro fuso: confirmação padrão, com o exibicao do CRM.
+    const padrao = `Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para ${r.exibicao}. ${AVISO_ATENDIMENTO_WHATSAPP} Até lá!`;
+    expect(textoConfirmacaoReuniao("Maria", r, "Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.")).toBe(padrao);
+    expect(textoConfirmacaoReuniao("Maria", r, "Combinado! 14/12 às 8h (horário de Cuiabá; 9h em Brasília) com a Dra. Fernanda.")).toBe(padrao);
+    expect(padrao).toContain("(horário de Brasília)");
   });
 });
 
@@ -617,10 +661,29 @@ describe("prompt com agenda", () => {
     expect(p).toContain("não fale em WhatsApp, número ou link");
   });
 
-  it("respostaConfirmaReuniao exige data, hora e advogado do CRM", () => {
-    const r = { exibicao: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)", advogado_nome: "Dra. Fernanda Dias" };
-    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.", r)).toBe(true);
-    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 08:00.", r)).toBe(false);
-    expect(respostaConfirmaReuniao("Combinado com a Fernanda às 08:00.", r)).toBe(false);
+  it("respostaConfirmaReuniao exige data, hora, advogado do CRM e o horário de Brasília", () => {
+    const r = { exibicao: "segunda-feira, 14/12 às 08:00 (horário de Brasília)", advogado_nome: "Dra. Fernanda Dias" };
+    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 8h (horário de Brasília) com a Dra. Fernanda.", r)).toBe(true);
+    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 8h, horário de Brasilia, com a Dra. Fernanda.", r)).toBe(true);
+    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.", r)).toBe(false);
+    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 8h (horário de Cuiabá) com a Dra. Fernanda.", r)).toBe(false);
+    expect(respostaConfirmaReuniao("Combinado! Segunda, 14/12 às 08:00 (horário de Brasília).", r)).toBe(false);
+    expect(respostaConfirmaReuniao("Combinado com a Fernanda às 08:00 (horário de Brasília).", r)).toBe(false);
+  });
+
+  it("prompt, ferramentas e exemplos só no horário de Brasília", () => {
+    const p = montarPromptSistema({
+      nomeAgente: "Cláudia",
+      escritorio: "Dias & Fernandes Advogados",
+      lead: { nome: "Maria", empresa: null },
+      agora: new Date("2026-12-10T15:00:00Z"),
+      agenda: { consultarHorarios: async () => ({}), agendarReuniao: async () => ({}) },
+    });
+    expect(FUSO_AGENTE).toBe("America/Sao_Paulo");
+    expect(p).toContain("Agora: quinta-feira, 10/12/2026, 12:00 (horário de Brasília).");
+    expect(p).toContain("citando dia, data e hora como no campo exibicao (horário de Brasília)");
+    expect(p).toContain('diga sempre "horário de Brasília"');
+    expect(p).toContain("confirme com ela o horário de Brasília antes de agendar");
+    expect(p).not.toMatch(/cuiab/i);
   });
 });

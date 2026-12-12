@@ -11,7 +11,8 @@ import type { LeadComCampanha, MensagemInbox } from "./tipos.ts";
 
 export const MODELO_AGENTE_PADRAO = "gpt-4o-mini";
 export const URL_OPENAI_CHAT = "https://api.openai.com/v1/chat/completions";
-export const FUSO_AGENTE = "America/Cuiaba";
+/** Todo o agendamento da Cláudia (oferta, interpretação, confirmação e respostas) usa o horário de Brasília. */
+export const FUSO_AGENTE = "America/Sao_Paulo";
 const NOME_FERRAMENTA = "registrar_turno";
 export const FERRAMENTA_CONSULTAR_HORARIOS = "consultar_horarios_disponiveis";
 export const FERRAMENTA_AGENDAR_REUNIAO = "agendar_reuniao_advogado";
@@ -40,7 +41,7 @@ const turnoSchema = z.object({
 export type TurnoDoDia = "manha" | "tarde" | "noite";
 
 export interface ArgsConsultaHorarios {
-  /** AAAA-MM-DD (Cuiabá): só horários a partir desta data. */
+  /** AAAA-MM-DD (horário de Brasília): só horários a partir desta data. */
   a_partir_de: string | null;
   turno: TurnoDoDia | null;
 }
@@ -71,7 +72,7 @@ export interface ContextoAgente {
   escritorio: string;
   lead: Pick<LeadComCampanha, "nome" | "empresa">;
   mensagens: MensagemInbox[];
-  /** Momento atual, para o agente entender "amanhã", "sexta" etc. no fuso de Cuiabá. */
+  /** Momento atual, para o agente entender "amanhã", "sexta" etc. no horário de Brasília. */
   agora?: Date;
   /** Agenda do CRM; sem ela, o agente só encaminha o lead para o advogado chamar. */
   agenda?: FerramentasAgenda;
@@ -95,7 +96,7 @@ export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): str
   const linhas = [
     `Você é ${ctx.nomeAgente}, atendente do escritório ${ctx.escritorio}. Você conversa pelo WhatsApp com pessoas de empresas que receberam uma mensagem do escritório sobre execução fiscal e questões tributárias.`,
     `Contato atual: ${contato}${empresa ? `, da empresa ${empresa}` : ""}.`,
-    ...(ctx.agora ? [`Agora: ${fmtAgora.format(ctx.agora)} (horário de Cuiabá).`] : []),
+    ...(ctx.agora ? [`Agora: ${fmtAgora.format(ctx.agora)} (horário de Brasília).`] : []),
     "",
     "Objetivo da conversa:",
     "1. Confirmar se a pessoa é quem cuida da parte tributária/fiscal da empresa (ou descobrir quem cuida).",
@@ -118,7 +119,8 @@ export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): str
     linhas.push(
       "",
       "Agendamento com o advogado:",
-      `- Assim que a pessoa confirmar que é a responsável pela parte tributária/fiscal ou demonstrar interesse em conversar, chame ${FERRAMENTA_CONSULTAR_HORARIOS} e ofereça de 2 a 3 opções próximas, citando dia, data e hora como no campo exibicao (horário de Cuiabá). Não encerre a conversa nem diga que o advogado vai chamar depois.`,
+      `- Assim que a pessoa confirmar que é a responsável pela parte tributária/fiscal ou demonstrar interesse em conversar, chame ${FERRAMENTA_CONSULTAR_HORARIOS} e ofereça de 2 a 3 opções próximas, citando dia, data e hora como no campo exibicao (horário de Brasília). Não encerre a conversa nem diga que o advogado vai chamar depois.`,
+      '- Todos os horários da agenda estão no horário de Brasília: ao oferecer e ao confirmar, diga sempre "horário de Brasília" e não converta para nenhum outro fuso. Interprete as respostas da pessoa ("às 10h", "amanhã à tarde") no horário de Brasília. Se ela citar outro fuso ou escolher um horário de uma mensagem anterior que não estava no horário de Brasília, confirme com ela o horário de Brasília antes de agendar.',
       "- Nunca invente, arredonde ou altere horários: ofereça somente horários retornados pela ferramenta.",
       `- Se a pessoa pedir outro dia, data ou turno, chame ${FERRAMENTA_CONSULTAR_HORARIOS} de novo com a_partir_de (AAAA-MM-DD) e/ou turno (manha, tarde, noite) e ofereça alternativas compatíveis.`,
       `- Quando a pessoa escolher e confirmar um dos horários, chame ${FERRAMENTA_AGENDAR_REUNIAO} com data_hora_inicio igual ao campo inicio desse horário. Se o resultado da consulta com esse horário não estiver nesta resposta (ele foi oferecido numa mensagem anterior), chame ${FERRAMENTA_CONSULTAR_HORARIOS} antes, com a_partir_de na data escolhida, para obter o inicio exato. Se a escolha estiver ambígua, pergunte antes de agendar.`,
@@ -136,7 +138,7 @@ export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): str
   );
   if (comAgenda) {
     linhas.push(
-      `- "reuniao_agendada": somente quando ${FERRAMENTA_AGENDAR_REUNIAO} retornou ok: true nesta resposta. Confirme a reunião com dia, horário de Cuiabá e nome do advogado.`,
+      `- "reuniao_agendada": somente quando ${FERRAMENTA_AGENDAR_REUNIAO} retornou ok: true nesta resposta. Confirme a reunião com dia, horário (horário de Brasília) e nome do advogado.`,
       '- "encaminhar_crm": a agenda falhou ou não tem horário livre, nenhum horário oferecido serviu, ou a pessoa prefere que o advogado entre em contato sem marcar horário agora. Agradeça e avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.',
       '- "continuar": qualquer outro caso, inclusive quando você estiver oferecendo horários ou aguardando a escolha. Responda e conduza a conversa para o objetivo.',
       'resumo_qualificacao: só quando a classificação for "encaminhar_crm" ou "reuniao_agendada" (caso contrário, null). Em 1 a 3 frases para o advogado: quem é a pessoa, se cuida do tributário, o interesse demonstrado e as dúvidas levantadas.',
@@ -197,7 +199,7 @@ const FERRAMENTA_CONSULTAR = {
   function: {
     name: FERRAMENTA_CONSULTAR_HORARIOS,
     description:
-      "Consulta os próximos horários livres reais na agenda dos advogados do escritório (fuso de Cuiabá). Use antes de oferecer horários e antes de agendar.",
+      "Consulta os próximos horários livres reais na agenda dos advogados do escritório (horário de Brasília). Use antes de oferecer horários e antes de agendar.",
     strict: true,
     parameters: {
       type: "object",
@@ -206,12 +208,12 @@ const FERRAMENTA_CONSULTAR = {
       properties: {
         a_partir_de: {
           type: ["string", "null"],
-          description: "Data AAAA-MM-DD (Cuiabá) a partir da qual buscar, quando a pessoa pedir um dia específico; senão null.",
+          description: "Data AAAA-MM-DD (horário de Brasília) a partir da qual buscar, quando a pessoa pedir um dia específico; senão null.",
         },
         turno: {
           type: ["string", "null"],
           enum: ["manha", "tarde", "noite", null],
-          description: "Turno pedido pela pessoa (manha: antes das 12h; tarde: 12h-18h; noite: depois das 18h); senão null.",
+          description: "Turno pedido pela pessoa, no horário de Brasília (manha: antes das 12h; tarde: 12h-18h; noite: depois das 18h); senão null.",
         },
       },
     },
@@ -232,7 +234,7 @@ const FERRAMENTA_AGENDAR = {
       properties: {
         data_hora_inicio: {
           type: "string",
-          description: "Valor exato do campo inicio do horário escolhido (ex.: 2026-12-14T08:00:00-04:00).",
+          description: "Valor exato do campo inicio do horário escolhido, sem alterar (ex.: 2026-12-14T09:00:00-03:00).",
         },
         resumo_conversa: {
           type: "string",
@@ -410,8 +412,9 @@ export function confirmacaoReuniao(nomeLead: string | null, reuniao: ReuniaoConf
 }
 
 /**
- * Texto final da confirmação: a resposta do modelo (se cita data, hora e advogado do CRM e não fala de
- * canal, número ou link) seguida do aviso fixo; senão, a confirmação padrão, que já traz o aviso.
+ * Texto final da confirmação: a resposta do modelo (se cita data, hora e advogado do CRM no horário de
+ * Brasília e não fala de canal, número ou link) seguida do aviso fixo; senão, a confirmação padrão, que já
+ * traz o aviso e o exibicao do CRM ("… (horário de Brasília)").
  */
 export function textoConfirmacaoReuniao(
   nomeLead: string | null,
@@ -424,9 +427,19 @@ export function textoConfirmacaoReuniao(
   return `${respostaModelo.trim()} ${AVISO_ATENDIMENTO_WHATSAPP}`;
 }
 
-/** A resposta do modelo cita a data, a hora e o advogado que o CRM confirmou (sem link nem outro canal)? */
+/** Rótulo obrigatório de toda confirmação: a reunião é sempre no horário de Brasília. */
+const ROTULO_BRASILIA = /\bbrasilia\b/;
+/** Outro fuso na confirmação contradiz o horário de Brasília do CRM. */
+const OUTRO_FUSO = /\b(cuiaba|mato grosso|manaus|utc|gmt)\b/;
+
+/**
+ * A resposta do modelo cita a data, a hora e o advogado que o CRM confirmou, no horário de Brasília
+ * (com o rótulo e sem outro fuso), sem link nem outro canal?
+ */
 export function respostaConfirmaReuniao(resposta: string, reuniao: ReuniaoConfirmada): boolean {
   if (citaOutroCanal(resposta)) return false;
+  const semAcento = normalizar(resposta);
+  if (!ROTULO_BRASILIA.test(semAcento) || OUTRO_FUSO.test(semAcento)) return false;
   const texto = resposta.toLowerCase();
   const exibicao = reuniao.exibicao ?? "";
   const data = /\b(\d{2})\/(\d{2})\b/.exec(exibicao);
@@ -471,18 +484,47 @@ export function perguntaSobreFormatoAtendimento(mensagem: string): boolean {
 }
 
 const DATA_HORA_CONFIRMADA =
-  /((?:segunda|terça|terca|quarta|quinta|sexta)(?:-feira)?|sábado|sabado|domingo)?,?\s*(\d{1,2}\/\d{2})\s+às\s+(\d{1,2}(?::\d{2}|h\d{0,2}))/i;
+  /((?:segunda|terça|terca|quarta|quinta|sexta)(?:-feira)?|sábado|sabado|domingo)?,?\s*(\d{1,2})\/(\d{2})\s+às\s+(\d{1,2})(?::(\d{2})|h(\d{2})?)/i;
 
-/** Dia e hora da reunião citados na confirmação enviada pela IA (null se não encontrados). */
-export function quandoDaReuniaoConfirmada(confirmacao: string | null | undefined): string | null {
+/**
+ * Confirmações enviadas antes da padronização no horário de Brasília (sem o rótulo "horário de Brasília",
+ * que toda confirmação atual traz) estão no fuso UTC-4, 1 h atrás de Brasília (UTC-3); nenhum dos dois
+ * tem horário de verão. Só o texto é convertido: o instante da reunião no CRM é o mesmo.
+ */
+const HORAS_ATE_BRASILIA_CONFIRMACAO_ANTIGA = 1;
+const DIAS_SEMANA = ["domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"];
+const dois = (n: number) => String(n).padStart(2, "0");
+
+/**
+ * Dia e hora da reunião, no horário de Brasília, citados na confirmação enviada pela IA (null se não
+ * encontrados). `enviadaEm` (data da mensagem) define o ano, para recalcular o dia da semana quando a
+ * conversão de uma confirmação antiga muda o dia.
+ */
+export function quandoDaReuniaoConfirmada(
+  confirmacao: string | null | undefined,
+  enviadaEm?: Date | string | null,
+): string | null {
   const m = confirmacao ? DATA_HORA_CONFIRMADA.exec(confirmacao) : null;
   if (!m) return null;
-  return `${m[1] ? `${m[1]}, ` : ""}${m[2]} às ${m[3]}`;
+  const [diaSemana, dia, mes, hora, minuto] = [m[1] ?? null, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5] ?? m[6] ?? 0)];
+  if (dia < 1 || dia > 31 || mes < 1 || mes > 12 || hora > 23 || minuto > 59) return null;
+  const doisDigitos = `${dois(dia)}/${dois(mes)}`;
+  if (ROTULO_BRASILIA.test(normalizar(confirmacao!))) {
+    return `${diaSemana ? `${diaSemana}, ` : ""}${doisDigitos} às ${dois(hora)}:${dois(minuto)}`;
+  }
+  // Confirmação antiga: converte para o horário de Brasília (pode virar o dia).
+  const ref = enviadaEm ? new Date(enviadaEm) : new Date();
+  const refValida = Number.isNaN(ref.getTime()) ? new Date() : ref;
+  let ano = refValida.getUTCFullYear();
+  if (mes < refValida.getUTCMonth() + 1 - 6) ano += 1; // reunião em janeiro marcada em dezembro
+  const d = new Date(Date.UTC(ano, mes - 1, dia, hora + HORAS_ATE_BRASILIA_CONFIRMACAO_ANTIGA, minuto));
+  const data = `${dois(d.getUTCDate())}/${dois(d.getUTCMonth() + 1)}`;
+  return `${diaSemana ? `${DIAS_SEMANA[d.getUTCDay()]}, ` : ""}${data} às ${dois(d.getUTCHours())}:${dois(d.getUTCMinutes())}`;
 }
 
 /** Resposta informativa para quem pergunta como será o atendimento depois de agendar. */
 export function respostaFormatoAtendimento(nomeLead: string | null, quando: string | null): string {
   const nome = primeiroNome(nomeLead);
-  const horario = quando ? `no horário agendado (${quando}, horário de Cuiabá)` : "no horário agendado";
+  const horario = quando ? `no horário agendado (${quando}, horário de Brasília)` : "no horário agendado";
   return `Oi${nome ? `, ${nome}` : ""}! O atendimento vai ser pelo WhatsApp: ${horario}, o próprio advogado vai entrar em contato com você, possivelmente de outro número. Não é preciso acessar nenhum link, é só ficar atento às mensagens.`;
 }
