@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 const lerMigracao = (arquivo: string) =>
   readFileSync(fileURLToPath(new URL(`../../supabase/migrations/${arquivo}`, import.meta.url)), "utf8");
@@ -544,6 +544,76 @@ describe("janela de disparo no horário de Brasília (migração 004)", () => {
                                from public.campanhas where id = $1`, [camp]);
     expect(depois).toEqual(antes);
     expect(antes).toMatchObject({ status: "pausada", limite_diario: 123, lote_por_minuto: 7, horario_inicio: "07:00:00", horario_fim: "22:00:00", total_leads: 3 });
+  });
+});
+
+describe("limites exatos da janela 07:00–22:00 no horário de Brasília (relógio controlado)", () => {
+  // As funções reais da 004 com o relógio da janela trocado por um relógio de teste:
+  // só a expressão que decide a janela muda; reservas, cotas e follow-ups seguem now().
+  const EXPRESSAO_JANELA = "now() at time zone 'America/Sao_Paulo'";
+  const RELOGIO = "public.relogio_janela_teste() at time zone 'America/Sao_Paulo'";
+  const definirRelogio = (instante: string) =>
+    db.query("update public.relogio_teste set agora = $1::timestamptz", [instante]);
+
+  beforeAll(async () => {
+    await db.exec(`
+      create table public.relogio_teste (agora timestamptz not null);
+      insert into public.relogio_teste values (now());
+      create function public.relogio_janela_teste() returns timestamptz
+        language sql stable as 'select agora from public.relogio_teste';
+    `);
+    expect(MIGRACAO_004.split(EXPRESSAO_JANELA)).toHaveLength(3); // uma por função
+    await db.exec(MIGRACAO_004.split(EXPRESSAO_JANELA).join(RELOGIO));
+  });
+
+  afterAll(async () => {
+    await db.exec(MIGRACAO_004); // devolve as funções originais para os demais testes
+    await db.exec("drop function public.relogio_janela_teste(); drop table public.relogio_teste;");
+  });
+
+  async function campanhaPadrao(extra: Record<string, unknown> = {}) {
+    const org = await criarOrg(`j${Math.random().toString(36).slice(2, 8)}`);
+    // Janela padrão de produção: seg–dom, 07:00 até 22:00 (término exclusivo).
+    const camp = await criarCampanha(org, { horario_inicio: "07:00", horario_fim: "22:00", dias_semana: [1, 2, 3, 4, 5, 6, 7], ...extra });
+    return { org, camp };
+  }
+
+  // Segunda-feira, 14/12/2026. Em Cuiabá (UTC-4) é 1 h mais cedo.
+  const CASOS: Array<[string, string, boolean]> = [
+    ["06:59 (Cuiabá 05:59)", "2026-12-14 06:59:00-03", false],
+    ["06:59:59", "2026-12-14 06:59:59-03", false],
+    ["07:00 (Cuiabá 06:00)", "2026-12-14 07:00:00-03", true],
+    ["21:59 (Cuiabá 20:59)", "2026-12-14 21:59:00-03", true],
+    ["21:59:59", "2026-12-14 21:59:59-03", true],
+    ["22:00 (Cuiabá 21:00)", "2026-12-14 22:00:00-03", false],
+  ];
+
+  it.each(CASOS)("primeiro contato às %s de Brasília [%s] → permitido=%s", async (_rotulo, instante, permitido) => {
+    const { org, camp } = await campanhaPadrao();
+    await criarLeads(org, camp, 1);
+    await definirRelogio(instante);
+    expect(await claim(10)).toHaveLength(permitido ? 1 : 0);
+  });
+
+  it.each(CASOS)("follow-up da cadência às %s de Brasília [%s] → permitido=%s", async (_rotulo, instante, permitido) => {
+    const { org, camp } = await campanhaPadrao({ template_nome: "execucao_fiscal_contato_v8" });
+    await criarLeads(org, camp, 1);
+    await db.query(
+      `update public.leads_outbound set status = 'entregue', wamid = 'wamid.' || id, enviado_em = now() - interval '25 hours'
+        where campanha_id = $1`,
+      [camp],
+    );
+    await definirRelogio(instante);
+    expect(await todos("select * from public.claim_followups_cadencia(10)")).toHaveLength(permitido ? 1 : 0);
+  });
+
+  it("o dia da semana também é o de Brasília: domingo 21:59 (segunda 00:59 UTC) é domingo", async () => {
+    const domingo = await campanhaPadrao({ dias_semana: [7] });
+    const segunda = await campanhaPadrao({ dias_semana: [1] });
+    await criarLeads(domingo.org, domingo.camp, 1, 0);
+    await criarLeads(segunda.org, segunda.camp, 1, 10);
+    await definirRelogio("2026-12-13 21:59:00-03");
+    expect((await claim(10)).map((l) => l.campanha_id)).toEqual([domingo.camp]);
   });
 });
 
