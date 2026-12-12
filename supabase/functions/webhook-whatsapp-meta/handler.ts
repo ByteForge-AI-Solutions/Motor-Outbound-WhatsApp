@@ -1,4 +1,12 @@
-import { confirmacaoReuniao, despedidaOptout, gerarTurnoAgente, respostaConfirmaReuniao } from "../_shared/agente-ia.ts";
+import {
+  despedidaOptout,
+  gerarTurnoAgente,
+  MOTIVO_PAUSA_REUNIAO,
+  perguntaSobreFormatoAtendimento,
+  quandoDaReuniaoConfirmada,
+  respostaFormatoAtendimento,
+  textoConfirmacaoReuniao,
+} from "../_shared/agente-ia.ts";
 import { criarFerramentasAgenda, type RespostaAgendamentoCrm, resolverDestinoAgenda } from "../_shared/crm-agenda.ts";
 import { comparacaoSegura, validarAssinaturaMeta } from "../_shared/crypto.ts";
 import { enviarParaCrm, montarPayloadHandoff, type OrigemHandoff } from "../_shared/crm.ts";
@@ -153,6 +161,19 @@ export async function processarWebhook(req: Request, deps: DependenciasWebhook):
       }
     }
 
+    // IA pausada por reunião agendada: só a dúvida sobre como será o atendimento recebe resposta
+    // automática (texto fixo, sem OpenAI e sem ferramentas de agenda: não há como reagendar aqui).
+    if (
+      !registro.atenderComIa && !optout && iaDisponivel && lead.ia_pausada &&
+      lead.ia_pausada_motivo === MOTIVO_PAUSA_REUNIAO && lead.status !== "bloqueado_optout"
+    ) {
+      tarefasIa.push(() =>
+        responderDuvidaPosAgendamento({ org, lead, msg, optout: false }, deps).catch((e) =>
+          log("erro na resposta pós-agendamento", { organizacao_id: org.id, lead_id: lead.id, erro: (e as Error).message })
+        )
+      );
+    }
+
     if (registro.atenderComIa) {
       resultado.atendimentos_ia++;
       tarefasIa.push(() =>
@@ -297,17 +318,47 @@ async function confirmarReuniao(
   respostaModelo: string | null,
   resumo: string | null,
 ): Promise<void> {
-  const texto = respostaModelo && respostaConfirmaReuniao(respostaModelo, reuniao)
-    ? respostaModelo
-    : confirmacaoReuniao(ctx.lead.nome, reuniao);
-  await enviarTextoIa(ctx, deps, texto);
-  await encaminharAoCrm(ctx, deps, "agente_ia", resumo, "reuniao_agendada");
+  // Sempre inclui o aviso: o advogado chama pelo WhatsApp no horário agendado, sem link.
+  await enviarTextoIa(ctx, deps, textoConfirmacaoReuniao(ctx.lead.nome, reuniao, respostaModelo));
+  await encaminharAoCrm(ctx, deps, "agente_ia", resumo, MOTIVO_PAUSA_REUNIAO);
   deps.log?.("reunião agendada pela IA", {
     organizacao_id: ctx.org.id,
     lead_id: ctx.lead.id,
     agenda_id: reuniao.agenda_id,
     duplicado: reuniao.duplicado,
   });
+}
+
+/**
+ * Lead com reunião agendada (IA pausada) pergunta como será o atendimento: responde que o próprio
+ * advogado chama pelo WhatsApp no horário agendado, sem link. Não chama a OpenAI nem a agenda do CRM
+ * (nenhum novo agendamento), não despausa a IA e não refaz o handoff. Fica em silêncio se o advogado
+ * ou a equipe já assumiu a conversa.
+ */
+async function responderDuvidaPosAgendamento(ctx: ContextoAtendimento, deps: DependenciasWebhook): Promise<void> {
+  const { org, lead, msg } = ctx;
+  const agora = (deps.agora ?? (() => new Date()))();
+  if (agora.getTime() - msg.timestamp.getTime() > JANELA_ATENDIMENTO_MS) return;
+
+  const historico = await deps.repo.listarMensagens(org.id, lead.id);
+  if (chegouMensagemMaisNova(historico, msg)) return; // a mais nova decide (rajada = uma resposta)
+
+  const ultimaSaida = historico.findLastIndex((m) => m.direcao === "saida");
+  const saida = ultimaSaida >= 0 ? historico[ultimaSaida] : null;
+  // Humano (operador/CRM) falou por último do lado do escritório: ele conduz, a automação não interfere.
+  if (!saida || saida.autor === "operador" || saida.autor === "crm") return;
+
+  const pendentes = historico.slice(ultimaSaida + 1).filter((m) => m.direcao === "entrada");
+  if (!pendentes.some((m) => perguntaSobreFormatoAtendimento(m.conteudo))) return;
+
+  const atual = await deps.repo.buscarLead(org.id, lead.id);
+  if (!atual || atual.status === "bloqueado_optout" || !atual.ia_pausada || atual.ia_pausada_motivo !== MOTIVO_PAUSA_REUNIAO) return;
+
+  const confirmacao = [...historico].reverse().find((m) => m.direcao === "saida" && m.autor === "ia" && quandoDaReuniaoConfirmada(m.conteudo));
+  const texto = respostaFormatoAtendimento(lead.nome, quandoDaReuniaoConfirmada(confirmacao?.conteudo));
+  if (await enviarTextoIa(ctx, deps, texto)) {
+    deps.log?.("dúvida pós-agendamento respondida", { organizacao_id: org.id, lead_id: lead.id });
+  }
 }
 
 async function enviarTextoIa(ctx: ContextoAtendimento, deps: DependenciasWebhook, texto: string): Promise<boolean> {

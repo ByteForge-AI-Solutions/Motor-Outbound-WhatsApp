@@ -219,6 +219,15 @@ ou demonstra interesse, ela consulta horários livres reais e oferece 2 a 3 opç
 lead pedir outro dia/turno, consulta de novo (`a_partir_de`, `turno`); quando o lead escolhe, marca a
 reunião e só então confirma. Se a agenda falhar ou não houver horário, volta ao `encaminhar_crm`.
 
+- Toda confirmação termina com um aviso fixo: no horário agendado o próprio advogado entra em contato
+  pelo WhatsApp, possivelmente de outro número, e não é preciso acessar nenhum link. Se o texto do modelo
+  fala de canal, número, "por aqui" ou link, ele é trocado pela confirmação padrão.
+- O pedido de agendamento vai sempre com `link_reuniao: ""`, que anula um eventual `dados_extras.link_reuniao`
+  (o CRM grava a reunião sem link de videoconferência).
+- Com a IA pausada por `reuniao_agendada`, só a pergunta sobre como será o atendimento (link, vídeo,
+  ligação, presencial...) recebe resposta automática: um texto fixo, sem OpenAI e sem a agenda (não
+  reagenda). Nada é respondido se um operador ou o advogado já escreveu depois da confirmação.
+
 ```http
 GET  <base>/api/outbound/horarios-disponiveis?area_caso=<dados_extras.tipo_caso>&telefone=<e164>&dias=5&por_dia=4
 POST <base>/api/outbound/agendar-reuniao

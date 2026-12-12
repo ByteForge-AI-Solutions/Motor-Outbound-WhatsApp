@@ -1,7 +1,14 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { processarWebhook } from "../supabase/functions/webhook-whatsapp-meta/handler.ts";
-import { montarPromptSistema, respostaConfirmaReuniao } from "@shared/agente-ia.ts";
+import {
+  AVISO_ATENDIMENTO_WHATSAPP,
+  montarPromptSistema,
+  perguntaSobreFormatoAtendimento,
+  quandoDaReuniaoConfirmada,
+  respostaConfirmaReuniao,
+  textoConfirmacaoReuniao,
+} from "@shared/agente-ia.ts";
 import {
   agendarReuniaoCrm,
   consultarHorariosCrm,
@@ -71,7 +78,7 @@ function respostaOpenAI(chamada: ChamadaFerramenta, id: string) {
   );
 }
 
-function corpo(texto: string, id: string) {
+function corpo(texto: string, id: string, ts = TS) {
   return JSON.stringify({
     object: "whatsapp_business_account",
     entry: [{
@@ -79,7 +86,7 @@ function corpo(texto: string, id: string) {
         field: "messages",
         value: {
           metadata: { phone_number_id: PNID },
-          messages: [{ from: "5565999991234", id, timestamp: String(TS), type: "text", text: { body: texto } }],
+          messages: [{ from: "5565999991234", id, timestamp: String(ts), type: "text", text: { body: texto } }],
         },
       }],
     }],
@@ -145,8 +152,8 @@ async function cenario(opcoes: {
     return new Response("{}", { status: 200 });
   });
 
-  const enviar = (texto: string, id: string) => {
-    const c = corpo(texto, id);
+  const enviar = (texto: string, id: string, ts = TS) => {
+    const c = corpo(texto, id, ts);
     return processarWebhook(
       new Request("https://x/webhook-whatsapp-meta", {
         method: "POST",
@@ -218,6 +225,7 @@ describe("helper das rotas de agenda do CRM", () => {
       data_hora_inicio: "2026-12-14T08:00:00-04:00",
       resumo_conversa: "Resumo",
       dados_extras: EXTRAS,
+      link_reuniao: "",
       area_caso: "tributario_execucao_fiscal",
     });
     const fetchFn = vi.fn(async () =>
@@ -314,11 +322,13 @@ describe("Cláudia agenda a reunião com o advogado", () => {
       data_hora_inicio: "2026-12-14T08:00:00-04:00",
       resumo_conversa: "Maria cuida do fiscal da ACME.",
       dados_extras: EXTRAS,
+      link_reuniao: "",
       area_caso: "tributario_execucao_fiscal",
       advogado_id: ADVOGADO_ID,
     });
 
-    expect(chamadas.meta.map((m) => m.text.body)).toEqual([confirmacao]);
+    // O aviso de atendimento pelo WhatsApp, sem link, é acrescentado à confirmação do modelo.
+    expect(chamadas.meta.map((m) => m.text.body)).toEqual([`${confirmacao} ${AVISO_ATENDIMENTO_WHATSAPP}`]);
     expect(lead).toMatchObject({ ia_pausada: true, ia_pausada_motivo: "reuniao_agendada", enviado_crm: true });
     // Histórico + resumo também vão ao receber-lead-outbound, com dados_extras integrais.
     expect(chamadas.crm).toEqual([
@@ -340,8 +350,64 @@ describe("Cláudia agenda a reunião com o advogado", () => {
     await enviar("Pode marcar segunda 8h", "wamid.in.1");
     expect(chamadas.agendar[0].body).not.toHaveProperty("advogado_id");
     expect(chamadas.meta.map((m) => m.text.body)).toEqual([
-      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). Até lá!",
+      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). " +
+      "No horário agendado, o próprio advogado vai entrar em contato com você pelo WhatsApp, possivelmente de outro número. " +
+      "Não é preciso acessar nenhum link. Até lá!",
     ]);
+  });
+
+  it("confirmação do modelo que pressupõe o número da Cláudia é trocada pela padrão", async () => {
+    const confirmacao = "Agendado, Maria! Segunda-feira, 14/12 às 08:00 (horário de Cuiabá) com a Dra. Fernanda Dias. " +
+      "Ela mesma vai te chamar aqui pelo WhatsApp nesse horário, sem precisar de nenhum link.";
+    const { enviar, chamadas } = await cenario({
+      roteiro: [
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "registrar_turno", args: { resposta: confirmacao, classificacao: "reuniao_agendada" } },
+      ],
+    });
+    await enviar("Pode marcar segunda 8h", "wamid.in.1");
+    const enviado = chamadas.meta[0].text.body;
+    expect(enviado).not.toContain("aqui");
+    expect(enviado).toBe(
+      "Perfeito, Maria! Sua reunião com Dra. Fernanda Dias está agendada para segunda-feira, 14/12 às 08:00 (horário de Cuiabá). " +
+        `${AVISO_ATENDIMENTO_WHATSAPP} Até lá!`,
+    );
+  });
+
+  it("link de videoconferência em dados_extras não chega à reunião (link_reuniao vazio no topo)", async () => {
+    const { enviar, chamadas, repo, lead } = await cenario({
+      roteiro: [
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        { nome: "registrar_turno", args: { resposta: "ok", classificacao: "reuniao_agendada" } },
+      ],
+    });
+    const extras = { ...EXTRAS, link_reuniao: "https://meet.google.com/abc-defg-hij" };
+    repo.leads.find((l) => l.id === lead.id)!.dados_extras = extras;
+    await enviar("Pode marcar segunda 8h", "wamid.in.1");
+    // dados_extras seguem integrais, mas o campo do topo anula o link no CRM.
+    expect(chamadas.agendar[0].body).toMatchObject({ link_reuniao: "", dados_extras: extras });
+  });
+
+  it("confirmação do modelo com link ou outro canal é trocada pela padrão (sem link)", async () => {
+    const { enviar, chamadas } = await cenario({
+      agendamento: { status: 201, corpo: { ...RESPOSTA_AGENDAMENTO, link_reuniao: "https://meet.exemplo.com/abc" } },
+      roteiro: [
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "" } },
+        {
+          nome: "registrar_turno",
+          args: {
+            resposta: "Agendado para 14/12 às 08:00 com a Dra. Fernanda. Entre pelo link https://meet.exemplo.com/abc",
+            classificacao: "reuniao_agendada",
+          },
+        },
+      ],
+    });
+    await enviar("Pode marcar segunda 8h", "wamid.in.1");
+    // O link do CRM não chega ao modelo nem ao lead.
+    expect(String(chamadas.openai[1].messages.at(-1)!.content)).not.toContain("meet.exemplo.com");
+    const enviado = chamadas.meta[0].text.body;
+    expect(enviado).not.toContain("https://");
+    expect(enviado).toContain(AVISO_ATENDIMENTO_WHATSAPP);
   });
 
   it("horário ocupado (409): avisa o modelo, que oferece outras opções sem pausar a IA", async () => {
@@ -399,6 +465,142 @@ describe("Cláudia agenda a reunião com o advogado", () => {
   });
 });
 
+describe("dúvida sobre o atendimento depois da reunião agendada", () => {
+  async function agendado() {
+    const c = await cenario({
+      roteiro: [
+        { nome: "agendar_reuniao_advogado", args: { data_hora_inicio: "2026-12-14T08:00:00-04:00", resumo_conversa: "r" } },
+        { nome: "registrar_turno", args: { resposta: "ok", classificacao: "reuniao_agendada", resumo_qualificacao: "r" } },
+      ],
+    });
+    await c.enviar("Pode marcar segunda 8h", "wamid.in.1");
+    expect(c.lead).toMatchObject({ ia_pausada: true, ia_pausada_motivo: "reuniao_agendada" });
+    return c;
+  }
+  const RESPOSTA_ESPERADA = "Oi, Maria! O atendimento vai ser pelo WhatsApp: no horário agendado (segunda-feira, 14/12 às 08:00, " +
+    "horário de Cuiabá), o próprio advogado vai entrar em contato com você, possivelmente de outro número. " +
+    "Não é preciso acessar nenhum link, é só ficar atento às mensagens.";
+
+  it("responde com a IA pausada, sem OpenAI, sem nova consulta/agendamento e sem novo handoff", async () => {
+    const { enviar, chamadas, lead } = await agendado();
+    const antes = { openai: chamadas.openai.length, agendar: chamadas.agendar.length, crm: chamadas.crm.length };
+
+    await enviar("Como vai ser a reunião? Vou receber algum link?", "wamid.in.2", TS + 5);
+
+    expect(chamadas.meta.at(-1)!.text.body).toBe(RESPOSTA_ESPERADA);
+    expect(chamadas.meta).toHaveLength(2);
+    expect(chamadas.openai).toHaveLength(antes.openai);
+    expect(chamadas.horarios).toHaveLength(0);
+    expect(chamadas.agendar).toHaveLength(antes.agendar);
+    expect(chamadas.crm).toHaveLength(antes.crm);
+    // Continua pausada pelo agendamento.
+    expect(lead).toMatchObject({ ia_pausada: true, ia_pausada_motivo: "reuniao_agendada", enviado_crm: true });
+
+    // Pedido de outro horário com a IA pausada não reagenda nem recebe resposta automática.
+    await enviar("Na verdade quero mudar para terça às 10h", "wamid.in.3", TS + 10);
+    expect(chamadas.meta).toHaveLength(2);
+    expect(chamadas.agendar).toHaveLength(antes.agendar);
+    expect(chamadas.openai).toHaveLength(antes.openai);
+  });
+
+  it("reentrega da mesma mensagem pela Meta não gera segunda resposta", async () => {
+    const { enviar, chamadas } = await agendado();
+    await enviar("Vai ser por vídeo?", "wamid.in.2", TS + 5);
+    await enviar("Vai ser por vídeo?", "wamid.in.2", TS + 5);
+    expect(chamadas.meta).toHaveLength(2);
+  });
+
+  it("mensagens que não perguntam sobre o atendimento ficam para o advogado", async () => {
+    const { enviar, chamadas } = await agendado();
+    await enviar("Obrigada!", "wamid.in.2", TS + 5);
+    await enviar("Preciso levar documentos?", "wamid.in.3", TS + 10);
+    expect(chamadas.meta).toHaveLength(1);
+  });
+
+  it("não interfere quando o advogado/equipe já assumiu a conversa", async () => {
+    const { enviar, chamadas, repo, lead } = await agendado();
+    await repo.registrarSaida({
+      organizacaoId: lead.organizacao_id,
+      leadId: lead.id,
+      campanhaId: lead.campanha_id,
+      conteudo: "Oi Maria, aqui é a Fernanda.",
+      wamid: "wamid.op.1",
+      autor: "operador",
+    });
+    await enviar("Como vai ser o atendimento?", "wamid.in.2", TS + 5);
+    expect(chamadas.meta).toHaveLength(1);
+  });
+
+  it("só vale para pausa por reunião agendada (encaminhado ao CRM não recebe resposta)", async () => {
+    const c = await cenario({
+      roteiro: [{ nome: "registrar_turno", args: { resposta: "Um advogado vai te chamar.", classificacao: "encaminhar_crm", resumo_qualificacao: "r" } }],
+    });
+    await c.enviar("Sou eu", "wamid.in.1");
+    expect(c.lead.ia_pausada_motivo).toBe("encaminhado_crm");
+    await c.enviar("Como vai ser a conversa?", "wamid.in.2", TS + 5);
+    expect(c.chamadas.meta).toHaveLength(1);
+  });
+
+  it("opt-out depois do agendamento continua com a despedida e sem resposta informativa", async () => {
+    const { enviar, chamadas, repo } = await agendado();
+    await enviar("parar", "wamid.in.2", TS + 5);
+    expect(repo.optouts.at(-1)!.motivo).toBe("palavra_chave");
+    expect(chamadas.meta.map((m) => m.text.body).some((t) => t.startsWith("Oi, Maria! O atendimento"))).toBe(false);
+  });
+});
+
+describe("regras da confirmação e da dúvida pós-agendamento", () => {
+  const r = { exibicao: "segunda-feira, 14/12 às 08:00 (horário de Cuiabá)", advogado_nome: "Dra. Fernanda Dias" };
+
+  it.each([
+    "Como vai ser a reunião?",
+    "como funciona o atendimento",
+    "Vai ser por vídeo?",
+    "É presencial?",
+    "Tem link?",
+    "Vou receber o link da reunião?",
+    "Preciso ir ao escritório?",
+    "Ele vai me ligar?",
+    "vai ser pelo whatsapp mesmo?",
+    "De que forma vai ser feita a conversa?",
+  ])("detecta dúvida sobre o formato: %s", (t) => expect(perguntaSobreFormatoAtendimento(t)).toBe(true));
+
+  it.each([
+    "Obrigada!",
+    "Ok, combinado",
+    "Preciso levar documentos?",
+    "Quero mudar para terça às 10h",
+    "Qual o valor da consulta?",
+    "Pode ser às 9 em vez de 8?",
+  ])("ignora o que não é sobre o formato: %s", (t) => expect(perguntaSobreFormatoAtendimento(t)).toBe(false));
+
+  it("extrai dia e hora da confirmação enviada", () => {
+    expect(quandoDaReuniaoConfirmada(`Perfeito! Agendada para ${r.exibicao}.`)).toBe("segunda-feira, 14/12 às 08:00");
+    expect(quandoDaReuniaoConfirmada("Agendado para 14/12 às 8h com a Dra. Fernanda")).toBe("14/12 às 8h");
+    expect(quandoDaReuniaoConfirmada("Agendado, até lá!")).toBeNull();
+  });
+
+  it("toda confirmação final traz o aviso fixo, sem link e sem pressupor o número da Cláudia", () => {
+    for (const modelo of [
+      null,
+      "Agendado!",
+      "Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.",
+      "14/12 às 08:00 com Fernanda, link: https://x.y",
+      "Combinado! 14/12 às 08:00 com a Dra. Fernanda, ela te chama por aqui.",
+      "Combinado! 14/12 às 08:00 com a Dra. Fernanda, ela te liga neste número.",
+    ]) {
+      const t = textoConfirmacaoReuniao("Maria Souza", r, modelo);
+      expect(t).toContain(AVISO_ATENDIMENTO_WHATSAPP);
+      expect(t.split("WhatsApp")).toHaveLength(2); // o canal só aparece no aviso
+      expect(t).not.toMatch(/https:\/\/|por aqui|neste número|aqui pelo/);
+    }
+    // Resposta do modelo boa: mantida, com o aviso ao final.
+    expect(textoConfirmacaoReuniao("Maria", r, "Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda.")).toBe(
+      `Combinado! Segunda, 14/12 às 8h com a Dra. Fernanda. ${AVISO_ATENDIMENTO_WHATSAPP}`,
+    );
+  });
+});
+
 describe("prompt com agenda", () => {
   it("instrui consultar horários reais, oferecer 2 a 3 opções e só confirmar após agendar", () => {
     const p = montarPromptSistema({
@@ -411,6 +613,8 @@ describe("prompt com agenda", () => {
     expect(p).toMatch(/Nunca invente, arredonde ou altere horários/);
     expect(p).toContain('"reuniao_agendada": somente quando agendar_reuniao_advogado retornou ok: true');
     expect(p).toContain('"opt_out"');
+    expect(p).toContain("vai entrar em contato pelo WhatsApp no horário agendado (podendo ser de outro número)");
+    expect(p).toContain("não fale em WhatsApp, número ou link");
   });
 
   it("respostaConfirmaReuniao exige data, hora e advogado do CRM", () => {

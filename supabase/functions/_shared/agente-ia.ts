@@ -123,6 +123,7 @@ export function montarPromptSistema(ctx: Omit<ContextoAgente, "mensagens">): str
       `- Se a pessoa pedir outro dia, data ou turno, chame ${FERRAMENTA_CONSULTAR_HORARIOS} de novo com a_partir_de (AAAA-MM-DD) e/ou turno (manha, tarde, noite) e ofereça alternativas compatíveis.`,
       `- Quando a pessoa escolher e confirmar um dos horários, chame ${FERRAMENTA_AGENDAR_REUNIAO} com data_hora_inicio igual ao campo inicio desse horário. Se o resultado da consulta com esse horário não estiver nesta resposta (ele foi oferecido numa mensagem anterior), chame ${FERRAMENTA_CONSULTAR_HORARIOS} antes, com a_partir_de na data escolhida, para obter o inicio exato. Se a escolha estiver ambígua, pergunte antes de agendar.`,
       `- Só confirme a reunião depois que ${FERRAMENTA_AGENDAR_REUNIAO} retornar ok: true. Na resposta, informe o dia e o horário (campo exibicao) e o nome do advogado (campo advogado_nome) retornados por ela.`,
+      "- Ao confirmar a reunião, não descreva como será o contato, não fale em WhatsApp, número ou link: o aviso de que o próprio advogado vai entrar em contato pelo WhatsApp no horário agendado (podendo ser de outro número) e de que não é preciso acessar nenhum link é acrescentado automaticamente à sua mensagem. Nunca envie link de reunião, videochamada ou endereço.",
       `- Se ${FERRAMENTA_AGENDAR_REUNIAO} disser que o horário ficou indisponível, consulte de novo e ofereça outras opções.`,
       "- Se a agenda não responder, não houver horário livre ou nenhum horário servir depois de oferecer alternativas, avise que um dos advogados do escritório vai chamar por aqui em breve para combinar o melhor horário.",
     );
@@ -368,7 +369,36 @@ export function despedidaOptout(nomeLead: string | null): string {
 export interface ReuniaoConfirmada {
   exibicao: string | null;
   advogado_nome: string | null;
-  link_reuniao?: string | null;
+}
+
+/**
+ * Aviso obrigatório em toda confirmação de reunião: o atendimento é pelo WhatsApp, sem link. Não
+ * pressupõe o número da Cláudia: o advogado pode chamar do próprio número.
+ */
+export const AVISO_ATENDIMENTO_WHATSAPP =
+  "No horário agendado, o próprio advogado vai entrar em contato com você pelo WhatsApp, possivelmente de outro número. Não é preciso acessar nenhum link.";
+
+/** Minúsculas e sem acentos, para comparar textos livres. */
+function normalizar(texto: string): string {
+  return texto.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+}
+
+/**
+ * O texto fala de como será o contato (WhatsApp, número, "por aqui", link)? Esse assunto é só do aviso
+ * fixo: o modelo poderia pressupor que o advogado usa o número da Cláudia.
+ */
+function falaDoContato(texto: string): boolean {
+  const t = normalizar(texto);
+  return /\b(whats ?app|zap|numero|por aqui|aqui (mesmo|pelo|no|nesta|neste|nessa|nesse)|nesta conversa|neste chat|links?)\b/.test(t);
+}
+
+/** Link, URL ou outro canal (vídeo, presencial) contradizem o atendimento pelo WhatsApp. */
+function citaOutroCanal(texto: string): boolean {
+  const t = normalizar(texto);
+  if (/https?:\/\/|www\./.test(t)) return true;
+  if (/\b(meet|zoom|teams|videochamada|video ?conferencia|chamada de video|presencial|endereco)\b/.test(t)) return true;
+  // "link" só é aceito em frase que nega a necessidade dele.
+  return /\blinks?\b/.test(t) && !/\b(nao|sem|nenhum)\b[^.!?]{0,60}\blinks?\b/.test(t);
 }
 
 /** Confirmação padrão da reunião, usada quando a resposta do modelo não traz os dados retornados pelo CRM. */
@@ -376,12 +406,27 @@ export function confirmacaoReuniao(nomeLead: string | null, reuniao: ReuniaoConf
   const nome = primeiroNome(nomeLead);
   const quando = reuniao.exibicao ?? "o horário combinado";
   const com = reuniao.advogado_nome ? `com ${reuniao.advogado_nome}` : "com um dos advogados do escritório";
-  const link = reuniao.link_reuniao ? ` O link da reunião é ${reuniao.link_reuniao}.` : "";
-  return `Perfeito${nome ? `, ${nome}` : ""}! Sua reunião ${com} está agendada para ${quando}.${link} Até lá!`;
+  return `Perfeito${nome ? `, ${nome}` : ""}! Sua reunião ${com} está agendada para ${quando}. ${AVISO_ATENDIMENTO_WHATSAPP} Até lá!`;
 }
 
-/** A resposta do modelo cita a data, a hora e o advogado que o CRM confirmou? */
+/**
+ * Texto final da confirmação: a resposta do modelo (se cita data, hora e advogado do CRM e não fala de
+ * canal, número ou link) seguida do aviso fixo; senão, a confirmação padrão, que já traz o aviso.
+ */
+export function textoConfirmacaoReuniao(
+  nomeLead: string | null,
+  reuniao: ReuniaoConfirmada,
+  respostaModelo: string | null,
+): string {
+  if (!respostaModelo || falaDoContato(respostaModelo) || !respostaConfirmaReuniao(respostaModelo, reuniao)) {
+    return confirmacaoReuniao(nomeLead, reuniao);
+  }
+  return `${respostaModelo.trim()} ${AVISO_ATENDIMENTO_WHATSAPP}`;
+}
+
+/** A resposta do modelo cita a data, a hora e o advogado que o CRM confirmou (sem link nem outro canal)? */
 export function respostaConfirmaReuniao(resposta: string, reuniao: ReuniaoConfirmada): boolean {
+  if (citaOutroCanal(resposta)) return false;
   const texto = resposta.toLowerCase();
   const exibicao = reuniao.exibicao ?? "";
   const data = /\b(\d{2})\/(\d{2})\b/.exec(exibicao);
@@ -398,4 +443,46 @@ export function respostaConfirmaReuniao(resposta: string, reuniao: ReuniaoConfir
     .find((p) => p && !/^(dr|dra|doutor|doutora)\.?$/.test(p)) ?? "";
   const okAdvogado = !advogado || texto.includes(advogado);
   return okData && okHora && okAdvogado;
+}
+
+// ----------------------------------------------------------------------------
+// Dúvida sobre o atendimento depois da reunião agendada (IA pausada)
+// ----------------------------------------------------------------------------
+
+/** Motivo de pausa gravado quando a Cláudia agenda a reunião. */
+export const MOTIVO_PAUSA_REUNIAO = "reuniao_agendada";
+
+const TEMA_ATENDIMENTO =
+  /\b(links?|video|videochamada|chamada|ligacao|ligar|liga|meet|zoom|teams|presencial|online|remot[oa]|escritorio|endereco|whatsapp|zap)\b/;
+const PERGUNTA_COMO =
+  /\b(como|onde|de que (jeito|forma|maneira)|qual (o )?(jeito|forma|meio))\b[^.!?]{0,60}\b(vai ser|sera|seria|vai funcionar|funciona|acontece|vai acontecer|ocorre|vai ocorrer|e feit[oa]|vai ser feit[oa]|faco|entro|acesso|participo|falo|fica|vou falar|me conecto|conecto)\b/;
+const INICIO_PERGUNTA = /^(vai|sera|e|eh|seria|vou|voces|vcs|o advogado|a advogada|ele|ela|preciso|tenho que|tem|precisa)\b/;
+
+/**
+ * A mensagem pergunta como será feito o atendimento/reunião (link, vídeo, ligação, presencial...)?
+ * Detecção determinística: com a IA pausada, só essa dúvida recebe resposta automática.
+ */
+export function perguntaSobreFormatoAtendimento(mensagem: string): boolean {
+  const t = normalizar(mensagem).replace(/\s+/g, " ").trim();
+  if (!t || t.length > 300) return false;
+  if (PERGUNTA_COMO.test(t)) return true;
+  const pergunta = t.includes("?") || INICIO_PERGUNTA.test(t);
+  return pergunta && TEMA_ATENDIMENTO.test(t);
+}
+
+const DATA_HORA_CONFIRMADA =
+  /((?:segunda|terça|terca|quarta|quinta|sexta)(?:-feira)?|sábado|sabado|domingo)?,?\s*(\d{1,2}\/\d{2})\s+às\s+(\d{1,2}(?::\d{2}|h\d{0,2}))/i;
+
+/** Dia e hora da reunião citados na confirmação enviada pela IA (null se não encontrados). */
+export function quandoDaReuniaoConfirmada(confirmacao: string | null | undefined): string | null {
+  const m = confirmacao ? DATA_HORA_CONFIRMADA.exec(confirmacao) : null;
+  if (!m) return null;
+  return `${m[1] ? `${m[1]}, ` : ""}${m[2]} às ${m[3]}`;
+}
+
+/** Resposta informativa para quem pergunta como será o atendimento depois de agendar. */
+export function respostaFormatoAtendimento(nomeLead: string | null, quando: string | null): string {
+  const nome = primeiroNome(nomeLead);
+  const horario = quando ? `no horário agendado (${quando}, horário de Cuiabá)` : "no horário agendado";
+  return `Oi${nome ? `, ${nome}` : ""}! O atendimento vai ser pelo WhatsApp: ${horario}, o próprio advogado vai entrar em contato com você, possivelmente de outro número. Não é preciso acessar nenhum link, é só ficar atento às mensagens.`;
 }

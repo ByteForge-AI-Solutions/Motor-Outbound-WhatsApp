@@ -233,6 +233,11 @@ export interface PayloadAgendamentoCrm {
   resumo_conversa: string | null;
   /** dados_extras do lead, repassados integralmente (área e tipo de caso incluídos). */
   dados_extras: Record<string, unknown>;
+  /**
+   * Sempre "": o atendimento é pelo WhatsApp, sem videoconferência. O CRM só lê
+   * dados_extras.link_reuniao quando este campo é null/ausente; "" o anula sem tirar nada de dados_extras.
+   */
+  link_reuniao: "";
   area_caso?: string;
   advogado_id?: string;
 }
@@ -253,6 +258,7 @@ export function montarPayloadAgendamento(params: {
     data_hora_inicio: params.dataHoraInicio,
     resumo_conversa: params.resumoConversa?.trim() || null,
     dados_extras: dadosExtrasDoLead(lead),
+    link_reuniao: "",
     ...(area ? { area_caso: area } : {}),
     ...(params.advogadoId ? { advogado_id: params.advogadoId } : {}),
   };
@@ -416,9 +422,8 @@ export function criarFerramentasAgenda(params: {
       ok: true,
       exibicao: r.dados.exibicao,
       advogado_nome: r.dados.advogado_nome,
-      link_reuniao: r.dados.link_reuniao,
       instrucao:
-        "Reunião agendada. Confirme ao contato o dia e horário (exibicao) e o nome do advogado (advogado_nome) e classifique como reuniao_agendada.",
+        "Reunião agendada. Confirme ao contato o dia e horário (exibicao) e o nome do advogado (advogado_nome), sem falar em WhatsApp, número ou link (o aviso sobre o contato do advogado é acrescentado automaticamente), e classifique como reuniao_agendada.",
     };
   }
 
