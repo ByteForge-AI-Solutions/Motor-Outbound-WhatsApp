@@ -14,7 +14,7 @@ Guia para o Claude Code no **Motor Outbound WhatsApp**: prospecção ativa pela 
 
 | Caminho | O que é |
 |---|---|
-| `supabase/migrations/001…004_*.sql` | Banco (RLS sem policies: só `service_role`). A `003_janela_disparo_padrao.sql` só altera os 3 defaults de `campanhas`. A `004_fuso_brasilia_janela_disparo.sql` redefine as duas funções de reserva no horário de Brasília. **Se 001 ou 002 forem reaplicadas, reaplique a 004 depois** (elas trazem as funções em Cuiabá). |
+| `supabase/migrations/001…005_*.sql` | Banco (RLS sem policies: só `service_role`). A `003_janela_disparo_padrao.sql` só altera os 3 defaults de `campanhas`. A `004_fuso_brasilia_janela_disparo.sql` redefine as duas funções de reserva no horário de Brasília. A `005_suspensao_prospeccao.sql` cria `controle_prospeccao` (trava de operações e envios, nasce suspensa) e redefine as duas funções de reserva com a trava. **Se 001 ou 002 forem reaplicadas, reaplique a 004 e depois a 005; se a 004 for reaplicada, reaplique a 005 depois.** |
 | `supabase/functions/processar-fila-disparo/` | Primeiro contato e follow-ups (cron a cada minuto) |
 | `supabase/functions/webhook-whatsapp-meta/` | Webhook da Meta, opt-out, Cláudia e handoff ao CRM |
 | `supabase/functions/api-crm-bridge/` | API REST usada pelo CRM (`x-org-api-key`) |
@@ -49,3 +49,4 @@ Não há arquivos protegidos por hash neste repositório. O que for mudar contra
 - Não abra, não copie, não cite e não faça commit de `.env.local`, credenciais, tokens (Meta, OpenAI, `CRON_TOKEN`, `crm_webhook_token`), `OUTBOUND_API_KEY`, `service_role` ou valores de `supabase secrets`. Para saber os nomes das variáveis, use `.env.example` e o `README.md`.
 - Planilhas de leads, telefones e conversas são dados pessoais (LGPD). Não os leia, não os copie para fixtures, logs, commits ou documentação.
 - Sem autorização explícita, não importe lotes, não ative campanhas, não envie mensagens, não faça deploy e não mexa no histórico de migrações.
+- A prospecção está suspensa (`controle_prospeccao`, migração 005). Não libere `operacoes_liberadas` nem `envios_liberados` sem a autorização expressa descrita no `STATUS.md` do CRM; não crie botão de reativação no painel.
