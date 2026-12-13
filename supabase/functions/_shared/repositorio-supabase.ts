@@ -3,6 +3,7 @@ import type {
   AtualizacaoCampanha,
   AutorMensagem,
   Campanha,
+  ControleProspeccao,
   FollowupReservado,
   ItemInbox,
   LeadComCampanha,
@@ -53,6 +54,22 @@ export function criarClienteServico(url: string, serviceRoleKey: string): Supaba
 
 export class RepositorioSupabase implements Repositorio {
   constructor(private readonly db: SupabaseClient) {}
+
+  // ------------------------------------------------------- trava (005)
+  /** Só `true` explícito libera; linha ausente vale suspenso. Erro de leitura sobe (quem chama fecha). */
+  async lerControleProspeccao(): Promise<ControleProspeccao> {
+    const { data, error } = await this.db
+      .from("controle_prospeccao")
+      .select("operacoes_liberadas, envios_liberados")
+      .eq("id", 1)
+      .maybeSingle();
+    falhar("lerControleProspeccao", error);
+    const linha = data as Partial<ControleProspeccao> | null;
+    return {
+      operacoes_liberadas: linha?.operacoes_liberadas === true,
+      envios_liberados: linha?.envios_liberados === true,
+    };
+  }
 
   // ----------------------------------------------------------------- fila
   async reservarLote(limite: number): Promise<LeadReservado[]> {

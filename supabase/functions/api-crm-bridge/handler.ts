@@ -18,6 +18,7 @@ import {
   montarPayloadTexto,
   type ResultadoEnvio,
 } from "../_shared/meta.ts";
+import { exigirLiberacao } from "../_shared/suspensao.ts";
 import { higienizarTelefoneBR } from "../_shared/telefone.ts";
 import type {
   AtualizacaoCampanha,
@@ -92,6 +93,8 @@ export async function processarBridge(req: Request, deps: DependenciasBridge): P
 
   let resp: Response;
   try {
+    // 005: rota de prospecção suspensa responde 423 antes de autenticar, ler o corpo, gravar ou chamar a Meta.
+    await exigirLiberacao(`${req.method} ${rota(req)}`, deps.repo, deps.log);
     const org = await autenticar(req, deps.repo);
     resp = await rotear(req, org, deps);
   } catch (e) {

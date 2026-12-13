@@ -4,6 +4,7 @@ import type {
   AtualizacaoCampanha,
   AutorMensagem,
   Campanha,
+  ControleProspeccao,
   FollowupReservado,
   ItemInbox,
   Lead,
@@ -43,6 +44,14 @@ export class RepositorioMemoria implements Repositorio {
   lote: LeadReservado[] = [];
   followups: FollowupReservado[] = [];
   chamadas: Array<{ metodo: string; args: unknown[] }> = [];
+  /**
+   * Trava da prospecção (005). Liberada por padrão para que os testes antigos continuem descrevendo o
+   * comportamento com envios liberados; os testes de suspensão travam explicitamente. Em produção a
+   * linha nasce suspensa (migração 005) e a falta dela também vale suspenso.
+   */
+  controle: ControleProspeccao | null = { operacoes_liberadas: true, envios_liberados: true };
+  /** Simula erro de leitura da trava (o código deve fechar). */
+  falharControle = false;
 
   private registrar(metodo: string, ...args: unknown[]) {
     this.chamadas.push({ metodo, args });
@@ -129,6 +138,16 @@ export class RepositorioMemoria implements Repositorio {
   private comCampanha(l: Lead): LeadComCampanha {
     const c = this.campanhas.find((x) => x.id === l.campanha_id);
     return { ...l, campanha_nome: c?.nome ?? "", campanha_template_nome: c?.template_nome ?? "" };
+  }
+
+  // ------------------------------------------------------------- trava
+  async lerControleProspeccao(): Promise<ControleProspeccao> {
+    this.registrar("lerControleProspeccao");
+    if (this.falharControle) throw new Error("controle_prospeccao indisponível");
+    return {
+      operacoes_liberadas: this.controle?.operacoes_liberadas === true,
+      envios_liberados: this.controle?.envios_liberados === true,
+    };
   }
 
   // ---------------------------------------------------------------- fila

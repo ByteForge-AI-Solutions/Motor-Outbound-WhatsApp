@@ -88,6 +88,26 @@ Crie o usuário administrador em Supabase → Authentication → Users e inclua 
 No `/admin`, cadastre o escritório (nome, Phone Number ID, token System User da Meta, URL e token do
 webhook do CRM). A **OUTBOUND_API_KEY** aparece uma única vez. No banco fica só o SHA-256 dela.
 
+## Suspensão da prospecção (migração 005)
+
+A tabela `controle_prospeccao` (uma linha, `id = 1`) é a trava da prospecção ativa. Os dois campos nascem
+**falsos** ao aplicar a 005, e linha ausente ou erro de leitura também valem como suspenso (falha fechada):
+
+| Campo | Libera | Com `false` |
+| --- | --- | --- |
+| `operacoes_liberadas` | `POST /campanhas`, `PATCH /campanhas` (ativar, pausar, concluir, limites) e `POST /importar-lote` | `423 operacoes_suspensas` |
+| `envios_liberados` | primeiro contato e follow-up (`processar-fila-disparo` e as duas funções de reserva) e `POST /templates/enviar` | fila: `200 { suspenso: true, codigo: "envios_suspensos" }` sem reservar; avulso: `423 envios_suspensos` |
+
+- A API responde 423 **antes** de autenticar, ler o corpo, gravar ou chamar a Meta.
+- As funções `claim_lote_disparo` e `claim_followups_cadencia` têm a mesma trava no SQL: com a prospecção
+  suspensa, não reservam nada, nem recuperam reservas órfãs. **Se a 004 (ou a 001/002) for reaplicada,
+  reaplique a 005 depois.**
+- Continuam funcionando: webhook da Meta, Cláudia, handoff ao CRM, opt-out, `POST /responder` (resposta
+  humana dentro da janela de 24 h, marcar como lida, bloquear opt-out, reenviar ao CRM) e as leituras
+  (`/resumo`, `/templates`, `/historico`, `/inbox`).
+- Não há botão no painel. A liberação é um `update` com a chave de servidor, feito só com autorização
+  expressa. O procedimento fica no `STATUS.md` do CRM.
+
 ## Cadência e limites
 
 `claim_lote_disparo(p_limite)` reserva leads com `FOR UPDATE SKIP LOCKED` (execuções concorrentes nunca

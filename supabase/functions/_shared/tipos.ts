@@ -185,7 +185,21 @@ export interface ResultadoEntrada {
  * organizacaoId explicitamente — os handlers sempre passam o id da organização
  * autenticada, nunca um valor vindo do corpo da requisição.
  */
+/**
+ * Trava da prospecção ativa (migração 005, tabela controle_prospeccao, linha única).
+ * Falso = suspenso. Sem a linha ou com erro de leitura, vale SUSPENSO (ver suspensao.ts).
+ */
+export interface ControleProspeccao {
+  /** Criar, alterar, ativar ou retomar campanha e importar leads (api-crm-bridge). */
+  operacoes_liberadas: boolean;
+  /** Primeiro contato, follow-up (processar-fila-disparo) e template avulso (POST /templates/enviar). */
+  envios_liberados: boolean;
+}
+
 export interface Repositorio {
+  // Trava da prospecção (005)
+  lerControleProspeccao(): Promise<ControleProspeccao>;
+
   // Fila de disparo
   reservarLote(limite: number): Promise<LeadReservado[]>;
   marcarEnviado(leadId: string, wamid: string): Promise<void>;

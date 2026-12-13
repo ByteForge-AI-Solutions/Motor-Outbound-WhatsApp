@@ -1,6 +1,7 @@
 import { descreverEnvioTemplate, resolverVariaveis, templateDaEtapa } from "../_shared/catalogo-templates.ts";
 import { comparacaoSegura } from "../_shared/crypto.ts";
 import { erro, json } from "../_shared/http.ts";
+import { CODIGO_ENVIOS_SUSPENSOS, lerControleSeguro } from "../_shared/suspensao.ts";
 import {
   classificarErroMeta,
   enviarMensagemMeta,
@@ -51,8 +52,26 @@ export async function processarFila(req: Request, deps: DependenciasFila): Promi
     ? Math.min(limiteParam, deps.loteMaximo)
     : deps.loteMaximo;
 
-  const lote = await deps.repo.reservarLote(limite);
   const log = deps.log ?? (() => {});
+
+  // 005: prospecção suspensa = nenhum primeiro contato nem follow-up. Confere ANTES de qualquer reserva
+  // (as funções SQL de reserva têm a mesma trava). Sem controle legível, fica suspenso.
+  const controle = await lerControleSeguro(deps.repo, log);
+  if (!controle.envios_liberados) {
+    log("envios suspensos: nada reservado", { codigo: CODIGO_ENVIOS_SUSPENSOS });
+    return json({
+      suspenso: true,
+      codigo: CODIGO_ENVIOS_SUSPENSOS,
+      reservados: 0,
+      enviados: 0,
+      falhas: 0,
+      devolvidos_fila: 0,
+      campanhas_pausadas: [],
+      followups: { reservados: 0, enviados: 0, falhas: 0, devolvidos_fila: 0 },
+    });
+  }
+
+  const lote = await deps.repo.reservarLote(limite);
 
   const resumo = {
     reservados: lote.length,
