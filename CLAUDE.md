@@ -14,7 +14,7 @@ Guia para o Claude Code no **Motor Outbound WhatsApp**: prospecção ativa pela 
 
 | Caminho | O que é |
 |---|---|
-| `supabase/migrations/001…004_*.sql` | Banco (RLS sem policies: só `service_role`). A `004_fuso_brasilia_janela_disparo.sql` redefine as funções de reserva no horário de Brasília. **Se 001, 002 ou 003 forem reaplicadas, reaplique a 004 depois.** |
+| `supabase/migrations/001…004_*.sql` | Banco (RLS sem policies: só `service_role`). A `003_janela_disparo_padrao.sql` só altera os 3 defaults de `campanhas`. A `004_fuso_brasilia_janela_disparo.sql` redefine as duas funções de reserva no horário de Brasília. **Se 001 ou 002 forem reaplicadas, reaplique a 004 depois** (elas trazem as funções em Cuiabá). |
 | `supabase/functions/processar-fila-disparo/` | Primeiro contato e follow-ups (cron a cada minuto) |
 | `supabase/functions/webhook-whatsapp-meta/` | Webhook da Meta, opt-out, Cláudia e handoff ao CRM |
 | `supabase/functions/api-crm-bridge/` | API REST usada pelo CRM (`x-org-api-key`) |
